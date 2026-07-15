@@ -1,0 +1,1081 @@
+# Claude Usage Overlay
+# Always-on-top mini overlay (rechtsonder) met je actuele Claude-limieten,
+# zoals /usage in Claude Code die toont. Data komt van het officiele
+# OAuth usage-endpoint van Anthropic; login wordt gelezen uit
+# %USERPROFILE%\.claude\.credentials.json en automatisch ververst.
+#
+# Start zonder console-venster via "Start Claude Usage Overlay.vbs".
+
+param(
+    [int]$IntervalSec = 60,
+    [string]$MockFile = "",  # pad naar JSON-bestand met test-data (alleen voor testen)
+    [string]$DumpPng = ""    # schrijft na 8s een self-render van de UI naar dit pad (debug)
+)
+
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+
+# --- Slechts 1 instantie tegelijk ---------------------------------------
+$mutex = New-Object System.Threading.Mutex($false, 'ClaudeUsageOverlayMutex')
+if (-not $mutex.WaitOne(0, $false)) { exit }
+
+# --- Instellingen (positie) ----------------------------------------------
+$SettingsDir  = Join-Path $env:LOCALAPPDATA 'ClaudeUsageOverlay'
+$SettingsFile = Join-Path $SettingsDir 'settings.json'
+$Settings = $null
+if (Test-Path $SettingsFile) {
+    try { $Settings = Get-Content $SettingsFile -Raw | ConvertFrom-Json } catch { $Settings = $null }
+}
+
+# Opgeslagen interval gebruiken, tenzij expliciet via parameter opgegeven
+if (-not $PSBoundParameters.ContainsKey('IntervalSec') -and $Settings -and $Settings.PSObject.Properties['intervalSec']) {
+    $IntervalSec = [int]$Settings.intervalSec
+}
+if ($IntervalSec -lt 15) { $IntervalSec = 15 }
+
+function Get-ConfigJson {
+    return (@{
+        intervalSec  = [int]$sync.IntervalSec
+        compact      = [bool]$script:Compact
+        bgIdleAlpha  = [int]$script:BgIdleAlpha
+        bgHoverAlpha = [int]$script:BgHoverAlpha
+        showCredits  = [bool]$script:ShowCredits
+        creditsInDot = [bool]$script:CreditsInDot
+        left         = $window.Left
+        bottom       = $script:AnchorBottom
+        userMoved    = [bool]$script:UserMoved
+    } | ConvertTo-Json)
+}
+
+function Save-Settings {
+    try {
+        if (-not (Test-Path $SettingsDir)) { New-Item -ItemType Directory -Path $SettingsDir | Out-Null }
+        Get-ConfigJson | Set-Content $SettingsFile -Encoding utf8
+    } catch { }
+}
+
+# --- Gedeelde staat met achtergrond-worker -------------------------------
+$sync = [hashtable]::Synchronized(@{
+    IntervalSec = $IntervalSec
+    MockFile    = $MockFile
+    Force       = $false
+    Fresh       = $false
+    Json        = $null
+    Error       = $null
+    Updated     = $null
+    Stop        = $false
+})
+
+# --- Worker: haalt usage op in een eigen runspace (UI blijft vloeiend) ---
+$workerScript = {
+    param($sync)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $credPath = Join-Path $env:USERPROFILE '.claude\.credentials.json'
+    $tokenUri = 'https://platform.claude.com/v1/oauth/token'
+    $usageUri = 'https://api.anthropic.com/api/oauth/usage'
+    $clientId = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'   # publieke client-id van Claude Code
+
+    while (-not $sync.Stop) {
+        $sync.Force = $false
+        try {
+            if ($sync.MockFile) {
+                $sync.Json = Get-Content $sync.MockFile -Raw
+                $sync.Error = $null
+            } else {
+                if (-not (Test-Path $credPath)) { throw 'NO_TOKEN' }
+                $creds = Get-Content $credPath -Raw | ConvertFrom-Json
+                $oauth = $creds.claudeAiOauth
+                if (-not $oauth -or -not $oauth.accessToken) { throw 'NO_TOKEN' }
+
+                # Token verversen als hij (bijna) verlopen is
+                $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                if ($oauth.expiresAt -and $oauth.refreshToken -and ($oauth.expiresAt -lt ($nowMs + 120000))) {
+                    $body = @{ grant_type = 'refresh_token'; refresh_token = $oauth.refreshToken; client_id = $clientId } | ConvertTo-Json
+                    $resp = Invoke-RestMethod -Uri $tokenUri -Method Post -Body $body -ContentType 'application/json' -TimeoutSec 20 `
+                        -UserAgent 'claude-cli/2.1.209 (external, cli)'
+                    $oauth.accessToken = $resp.access_token
+                    if ($resp.refresh_token) { $oauth.refreshToken = $resp.refresh_token }
+                    if ($resp.expires_in)   { $oauth.expiresAt = $nowMs + ([long]$resp.expires_in * 1000) }
+                    $creds | ConvertTo-Json -Depth 15 | Set-Content $credPath -Encoding utf8
+                }
+
+                $headers = @{
+                    'Authorization'  = "Bearer $($oauth.accessToken)"
+                    'anthropic-beta' = 'oauth-2025-04-20'
+                }
+                $usage = Invoke-RestMethod -Uri $usageUri -Headers $headers -TimeoutSec 20 `
+                    -UserAgent 'claude-cli/2.1.209 (external, cli)'
+                $sync.Json = $usage | ConvertTo-Json -Depth 15
+                $sync.Error = $null
+            }
+        } catch {
+            $msg = $_.Exception.Message
+            if ($msg -eq 'NO_TOKEN') {
+                $sync.Error = 'NO_TOKEN'
+            } elseif ($msg -match '401|Unauthorized') {
+                $sync.Error = 'Token verlopen of ongeldig (401). Log opnieuw in.'
+            } else {
+                $sync.Error = $msg
+            }
+        }
+
+        # Servicestatus van status.claude.com (werkt ook zonder login);
+        # summary.json bevat ook componenten en actuele incidenten
+        try {
+            $st = Invoke-RestMethod -Uri 'https://status.claude.com/api/v2/summary.json' -TimeoutSec 15
+            $sync.StatusJson = $st | ConvertTo-Json -Depth 12
+        } catch {
+            $sync.StatusJson = $null
+        }
+
+        $sync.Updated = Get-Date
+        $sync.Fresh = $true
+
+        # Wachten tot volgend interval, maar direct door bij Force/Stop
+        for ($i = 0; $i -lt $sync.IntervalSec; $i++) {
+            if ($sync.Force -or $sync.Stop) { break }
+            Start-Sleep -Seconds 1
+        }
+    }
+}
+
+$runspace = [runspacefactory]::CreateRunspace()
+$runspace.Open()
+$worker = [powershell]::Create()
+$worker.Runspace = $runspace
+[void]$worker.AddScript($workerScript).AddArgument($sync)
+$workerHandle = $worker.BeginInvoke()
+
+# --- UI -------------------------------------------------------------------
+[xml]$xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Claude usage" Width="300" SizeToContent="Height"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize" ShowActivated="False">
+  <Border x:Name="RootBorder" CornerRadius="12" Background="#F0191A20"
+          BorderBrush="#33FFFFFF" BorderThickness="1" Padding="14,11,14,9">
+    <StackPanel>
+      <DockPanel>
+        <Button x:Name="CloseBtn" DockPanel.Dock="Right" Width="20" Height="20"
+                Background="Transparent" BorderThickness="0" Foreground="#77FFFFFF"
+                FontFamily="Segoe MDL2 Assets" FontSize="10" Content="&#xE711;" Cursor="Hand"/>
+        <Button x:Name="CompactBtn" DockPanel.Dock="Right" Width="20" Height="20"
+                Background="Transparent" BorderThickness="0" Foreground="#77FFFFFF"
+                FontFamily="Segoe MDL2 Assets" FontSize="10" Content="&#xE70E;" Cursor="Hand"
+                Margin="0,0,2,0"/>
+        <Button x:Name="SyncBtn" DockPanel.Dock="Right" Width="20" Height="20"
+                Background="Transparent" BorderThickness="0" Foreground="#77FFFFFF"
+                FontFamily="Segoe MDL2 Assets" FontSize="10" Content="&#xE72C;" Cursor="Hand"
+                Margin="0,0,2,0" ToolTip="Nu verversen"/>
+        <Button x:Name="GearBtn" DockPanel.Dock="Right" Width="20" Height="20"
+                Background="Transparent" BorderThickness="0" Foreground="#77FFFFFF"
+                FontFamily="Segoe MDL2 Assets" FontSize="10" Content="&#xE713;" Cursor="Hand"
+                Margin="0,0,2,0" ToolTip="Instellingen"/>
+        <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="#777777" VerticalAlignment="Center"/>
+        <TextBlock Text="Claude usage" Foreground="#EDEDED" FontWeight="SemiBold"
+                   FontSize="13" Margin="8,0,0,0" VerticalAlignment="Center"/>
+      </DockPanel>
+      <StackPanel x:Name="RowsHost" Margin="0,10,0,0"/>
+      <Border Height="1" Background="#22FFFFFF" Margin="0,3,0,7"/>
+      <DockPanel x:Name="StatusRow">
+        <Ellipse x:Name="SvcDot" Width="7" Height="7" Fill="#777777" VerticalAlignment="Center"/>
+        <TextBlock x:Name="SvcText" FontSize="10.5" Foreground="#BBFFFFFF"
+                   Margin="7,0,0,0" VerticalAlignment="Center" Text="Status ophalen..."/>
+      </DockPanel>
+      <TextBlock x:Name="FooterText" FontSize="10" Foreground="#88FFFFFF"
+                 Margin="0,6,0,0" TextWrapping="Wrap" Text="Laden..."/>
+    </StackPanel>
+  </Border>
+</Window>
+"@
+
+$reader = New-Object System.Xml.XmlNodeReader $xaml
+$window = [Windows.Markup.XamlReader]::Load($reader)
+$RootBorder = $window.FindName('RootBorder')
+$RowsHost   = $window.FindName('RowsHost')
+$FooterText = $window.FindName('FooterText')
+$StatusDot  = $window.FindName('StatusDot')
+$CloseBtn   = $window.FindName('CloseBtn')
+$CompactBtn = $window.FindName('CompactBtn')
+$SyncBtn    = $window.FindName('SyncBtn')
+$GearBtn    = $window.FindName('GearBtn')
+$StatusRow  = $window.FindName('StatusRow')
+$SvcDot     = $window.FindName('SvcDot')
+$SvcText    = $window.FindName('SvcText')
+
+# Instelbare opties (met defaults), overschreven door settings.json
+$script:BgIdleAlpha  = 70    # dekking in rust (%)
+$script:BgHoverAlpha = 94    # dekking bij hover (%)
+$script:ShowCredits  = $true # extra usage (credits)-balk tonen
+$script:CreditsInDot = $true # credits meetellen in het statusbolletje
+if ($Settings) {
+    if ($Settings.PSObject.Properties['bgIdleAlpha'])  { $script:BgIdleAlpha  = [int]$Settings.bgIdleAlpha }
+    if ($Settings.PSObject.Properties['bgHoverAlpha']) { $script:BgHoverAlpha = [int]$Settings.bgHoverAlpha }
+    if ($Settings.PSObject.Properties['showCredits'])  { $script:ShowCredits  = [bool]$Settings.showCredits }
+    if ($Settings.PSObject.Properties['creditsInDot']) { $script:CreditsInDot = [bool]$Settings.creditsInDot }
+}
+$script:BgIdleAlpha  = [Math]::Min(100, [Math]::Max(10, $script:BgIdleAlpha))
+$script:BgHoverAlpha = [Math]::Min(100, [Math]::Max(30, $script:BgHoverAlpha))
+
+# Achtergrond: doorzichtig in rust, dekkend bij hover
+function Set-BackgroundColor([Windows.Media.Color]$color) {
+    $anim = New-Object Windows.Media.Animation.ColorAnimation
+    $anim.To = $color
+    $anim.Duration = [Windows.Duration]([TimeSpan]::FromMilliseconds(160))
+    $script:BgBrush.BeginAnimation([Windows.Media.SolidColorBrush]::ColorProperty, $anim)
+}
+
+function Update-BgColors {
+    $idleHex  = '{0:X2}' -f [int][Math]::Round(255.0 * $script:BgIdleAlpha / 100.0)
+    $hoverHex = '{0:X2}' -f [int][Math]::Round(255.0 * $script:BgHoverAlpha / 100.0)
+    $script:BgIdleColor  = [Windows.Media.Color][Windows.Media.ColorConverter]::ConvertFromString("#$idleHex" + '191A20')
+    $script:BgHoverColor = [Windows.Media.Color][Windows.Media.ColorConverter]::ConvertFromString("#$hoverHex" + '191A20')
+    if ($RootBorder.IsMouseOver) { Set-BackgroundColor $script:BgHoverColor }
+    else { Set-BackgroundColor $script:BgIdleColor }
+}
+
+$script:BgIdleColor  = [Windows.Media.Color][Windows.Media.ColorConverter]::ConvertFromString('#B3191A20')
+$script:BgHoverColor = [Windows.Media.Color][Windows.Media.ColorConverter]::ConvertFromString('#F0191A20')
+$script:BgBrush = New-Object Windows.Media.SolidColorBrush($script:BgIdleColor)
+$RootBorder.Background = $script:BgBrush
+Update-BgColors
+
+$RootBorder.Add_MouseEnter({ Set-BackgroundColor $script:BgHoverColor })
+$RootBorder.Add_MouseLeave({ Set-BackgroundColor $script:BgIdleColor })
+
+$script:UserMoved = $false
+if ($Settings -and $Settings.PSObject.Properties['userMoved']) { $script:UserMoved = [bool]$Settings.userMoved }
+$script:Rows = @()          # per balk: @{ ResetText = TextBlock; ResetsAt = DateTimeOffset of $null }
+$script:AnchorBottom = 0.0  # vaste onderkant; venster groeit omhoog
+$script:PkceVerifier = $null
+$script:LoginUiShown = $false
+$script:LastJson = $null
+$script:Compact = $false
+if ($Settings -and $Settings.PSObject.Properties['compact']) { $script:Compact = [bool]$Settings.compact }
+$ClientId = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'   # publieke client-id van Claude Code
+$NormalWidth  = 300.0
+$CompactWidth = 220.0
+
+$FontFam = New-Object Windows.Media.FontFamily 'Segoe UI'
+
+function Get-TrackWidth { return ([double]$window.Width - 32.0) }
+
+function Set-WindowWidth([double]$w) {
+    if ([Math]::Abs($window.Width - $w) -lt 0.5) { return }
+    $right = $window.Left + $window.Width
+    $window.Width = $w
+    $window.Left = $right - $w
+}
+
+function Get-BarColor([double]$pct) {
+    if ($pct -ge 90) { return '#F25757' }
+    if ($pct -ge 70) { return '#F2A93B' }
+    return '#57C77A'
+}
+
+function Get-FullBucketLabel([string]$key) {
+    switch ($key) {
+        'five_hour'            { return 'Sessie (5 uur)' }
+        'seven_day'            { return 'Week - alle modellen' }
+        'seven_day_fable'      { return 'Week - Fable' }
+        'seven_day_sonnet'     { return 'Week - Sonnet' }
+        'seven_day_opus'       { return 'Week - Opus' }
+        'seven_day_oauth_apps' { return 'Week - apps' }
+        'extra_usage'          { return 'Extra usage (credits)' }
+        default                { return ($key -replace '_', ' ') }
+    }
+}
+
+function Get-BucketLabel([string]$key) {
+    if ($script:Compact) {
+        switch ($key) {
+            'five_hour'            { return 'Sessie' }
+            'seven_day'            { return 'Week' }
+            'seven_day_fable'      { return 'Fable' }
+            'seven_day_sonnet'     { return 'Sonnet' }
+            'seven_day_opus'       { return 'Opus' }
+            'seven_day_oauth_apps' { return 'Apps' }
+            'extra_usage'          { return 'Credits' }
+            default                { return ($key -replace '_', ' ') }
+        }
+    }
+    return Get-FullBucketLabel $key
+}
+
+function Convert-ResetsAt($value) {
+    if ($null -eq $value) { return $null }
+    try {
+        if ($value -is [datetime]) { return [DateTimeOffset]$value }
+        if ($value -is [long] -or $value -is [int] -or $value -is [double]) {
+            return [DateTimeOffset]::FromUnixTimeSeconds([long]$value)
+        }
+        return [DateTimeOffset]::Parse([string]$value, [Globalization.CultureInfo]::InvariantCulture)
+    } catch { return $null }
+}
+
+function Format-Countdown($resetsAt) {
+    if ($null -eq $resetsAt) { return '' }
+    $delta = $resetsAt - [DateTimeOffset]::Now
+    if ($delta.TotalSeconds -le 0) { return 'reset bezig...' }
+    if ($delta.TotalDays -ge 1) {
+        return ('reset over {0}d {1}u' -f [int][math]::Floor($delta.TotalDays), $delta.Hours)
+    }
+    if ($delta.TotalHours -ge 1) {
+        return ('reset over {0}u {1:d2}m' -f [int][math]::Floor($delta.TotalHours), $delta.Minutes)
+    }
+    return ('reset over {0}m' -f [int][math]::Ceiling($delta.TotalMinutes))
+}
+
+function New-TextBlock([string]$text, [double]$size, [string]$color, [string]$weight) {
+    $tb = New-Object Windows.Controls.TextBlock
+    $tb.Text = $text; $tb.FontSize = $size; $tb.FontFamily = $FontFam
+    $tb.Foreground = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString($color))
+    if ($weight -eq 'bold') { $tb.FontWeight = [Windows.FontWeights]::SemiBold }
+    return $tb
+}
+
+function Show-Message([string]$text) {
+    $RowsHost.Children.Clear()
+    $script:Rows = @()
+    $tb = New-TextBlock $text 11 '#CCCCCC' ''
+    $tb.TextWrapping = 'Wrap'
+    [void]$RowsHost.Children.Add($tb)
+}
+
+# --- Ingebouwde login (OAuth met PKCE, zelfde flow als Claude Code) --------
+function New-Base64Url([byte[]]$bytes) {
+    return [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+}
+
+function Start-BrowserLogin {
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $vb = New-Object byte[] 32
+    $rng.GetBytes($vb)
+    $script:PkceVerifier = New-Base64Url $vb
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $challenge = New-Base64Url ($sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($script:PkceVerifier)))
+    $redirect = [uri]::EscapeDataString('https://platform.claude.com/oauth/code/callback')
+    $scope = [uri]::EscapeDataString('org:create_api_key user:profile user:inference')
+    $url = 'https://claude.ai/oauth/authorize?code=true' +
+           "&client_id=$ClientId" +
+           '&response_type=code' +
+           "&redirect_uri=$redirect" +
+           "&scope=$scope" +
+           "&code_challenge=$challenge" +
+           '&code_challenge_method=S256' +
+           "&state=$($script:PkceVerifier)"
+    Start-Process $url
+}
+
+function Complete-BrowserLogin {
+    $pasted = ''
+    if ($script:LoginCodeBox) { $pasted = $script:LoginCodeBox.Text.Trim() }
+    if (-not $script:PkceVerifier) { $script:LoginStatus.Text = 'Klik eerst op "Open login-pagina".'; return }
+    if (-not $pasted) { $script:LoginStatus.Text = 'Plak eerst de code uit de browser.'; return }
+
+    $parts = $pasted -split '#', 2
+    $body = @{
+        grant_type    = 'authorization_code'
+        code          = $parts[0]
+        client_id     = $ClientId
+        redirect_uri  = 'https://platform.claude.com/oauth/code/callback'
+        code_verifier = $script:PkceVerifier
+    }
+    if ($parts.Count -gt 1 -and $parts[1]) { $body.state = $parts[1] }
+
+    try {
+        if ($script:LoginConfirmBtn) { $script:LoginConfirmBtn.IsEnabled = $false }
+        $script:LoginStatus.Text = 'Bezig met inloggen...'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $resp = Invoke-RestMethod -Uri 'https://platform.claude.com/v1/oauth/token' -Method Post `
+            -ContentType 'application/json' -Body ($body | ConvertTo-Json) -TimeoutSec 30 `
+            -Headers @{ 'anthropic-beta' = 'oauth-2025-04-20' } -UserAgent 'claude-cli/2.1.209 (external, cli)'
+
+        $credPath = Join-Path $env:USERPROFILE '.claude\.credentials.json'
+        $creds = $null
+        if (Test-Path $credPath) {
+            try { $creds = Get-Content $credPath -Raw | ConvertFrom-Json } catch { $creds = $null }
+        }
+        if (-not $creds) { $creds = New-Object PSCustomObject }
+
+        $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        $oauth = [PSCustomObject]@{
+            accessToken  = $resp.access_token
+            refreshToken = $resp.refresh_token
+            expiresAt    = $nowMs + ([long]$resp.expires_in * 1000)
+            scopes       = @('user:inference', 'user:profile')
+        }
+        if ($creds.PSObject.Properties['claudeAiOauth']) { $creds.claudeAiOauth = $oauth }
+        else { $creds | Add-Member -NotePropertyName claudeAiOauth -NotePropertyValue $oauth }
+
+        $credDir = Split-Path $credPath
+        if (-not (Test-Path $credDir)) { New-Item -ItemType Directory -Path $credDir | Out-Null }
+        $creds | ConvertTo-Json -Depth 15 | Set-Content $credPath -Encoding utf8
+
+        $script:LoginStatus.Text = 'Gelukt! Usage wordt opgehaald...'
+        $script:LoginUiShown = $false
+        $sync.Force = $true
+    } catch {
+        $status = $null
+        if ($_.Exception.Response) { try { $status = [int]$_.Exception.Response.StatusCode } catch { } }
+        if ($status -eq 429) {
+            $script:LoginStatus.Text = 'Even te druk (429). Wacht 1-2 minuten en klik dan nogmaals op Bevestigen - dezelfde code blijft geldig.'
+        } elseif ($status -eq 400 -or $status -eq 401 -or $status -eq 403) {
+            $script:LoginStatus.Text = 'Code niet (meer) geldig. Haal via knop 1 een nieuwe code op en plak die opnieuw.'
+        } else {
+            $m = $_.Exception.Message
+            if ($m.Length -gt 120) { $m = $m.Substring(0, 120) + '...' }
+            $script:LoginStatus.Text = 'Mislukt: ' + $m
+        }
+    } finally {
+        if ($script:LoginConfirmBtn) { $script:LoginConfirmBtn.IsEnabled = $true }
+    }
+}
+
+function New-LoginButton([string]$text) {
+    $btn = New-Object Windows.Controls.Button
+    $btn.Content = $text
+    $btn.FontSize = 11
+    $btn.FontFamily = $FontFam
+    $btn.Cursor = 'Hand'
+    $btn.Padding = '8,4,8,4'
+    $btn.Margin = '0,0,0,8'
+    $btn.HorizontalAlignment = 'Left'
+    $btn.BorderThickness = 0
+    $btn.Background = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#D97757'))
+    $btn.Foreground = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#FFFFFF'))
+    return $btn
+}
+
+function Show-LoginUI {
+    if ($script:LoginUiShown) { return }
+    $script:LoginUiShown = $true
+    Set-WindowWidth $NormalWidth   # login-formulier heeft de ruimte nodig
+    $FooterText.Visibility = 'Visible'
+    $RowsHost.Children.Clear()
+    $script:Rows = @()
+
+    $msg = New-TextBlock 'Nog niet ingelogd. Log eenmalig in met je Claude-account:' 11 '#CCCCCC' ''
+    $msg.TextWrapping = 'Wrap'
+    $msg.Margin = '0,0,0,8'
+    [void]$RowsHost.Children.Add($msg)
+
+    $btn1 = New-LoginButton '1. Open login-pagina'
+    $btn1.Add_Click({
+        try {
+            Start-BrowserLogin
+            $script:LoginStatus.Text = 'Browser geopend. Log in, kopieer de code en plak hem hieronder.'
+        } catch {
+            $script:LoginStatus.Text = 'Kon browser niet openen: ' + $_.Exception.Message
+        }
+    })
+    [void]$RowsHost.Children.Add($btn1)
+
+    $lbl = New-TextBlock '2. Plak hier de code uit de browser:' 11 '#CCCCCC' ''
+    $lbl.Margin = '0,0,0,4'
+    [void]$RowsHost.Children.Add($lbl)
+
+    $tb = New-Object Windows.Controls.TextBox
+    $tb.FontSize = 11
+    $tb.FontFamily = $FontFam
+    $tb.Margin = '0,0,0,8'
+    $tb.Padding = '4,3,4,3'
+    $tb.Background = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#26FFFFFF'))
+    $tb.Foreground = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#EDEDED'))
+    $tb.BorderBrush = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#44FFFFFF'))
+    $tb.CaretBrush = $tb.Foreground
+    $script:LoginCodeBox = $tb
+    [void]$RowsHost.Children.Add($tb)
+
+    $btn2 = New-LoginButton '3. Bevestigen'
+    $btn2.Add_Click({ Complete-BrowserLogin })
+    $script:LoginConfirmBtn = $btn2
+    [void]$RowsHost.Children.Add($btn2)
+
+    $status = New-TextBlock '' 10 '#F2A93B' ''
+    $status.TextWrapping = 'Wrap'
+    $script:LoginStatus = $status
+    [void]$RowsHost.Children.Add($status)
+}
+
+function Render-Usage([string]$json) {
+    $data = $json | ConvertFrom-Json
+    $order = @('five_hour', 'seven_day', 'seven_day_sonnet', 'seven_day_opus', 'seven_day_oauth_apps')
+    $buckets = @()
+    foreach ($key in $order) {
+        $p = $data.PSObject.Properties[$key]
+        if ($p -and $p.Value -and $p.Value.PSObject.Properties['utilization'] -and $null -ne $p.Value.utilization) {
+            $buckets += ,@($key, $p.Value)
+        }
+    }
+    foreach ($p in $data.PSObject.Properties) {
+        if ($p.Name -eq 'extra_usage' -and -not $script:ShowCredits) { continue }
+        if ($order -notcontains $p.Name -and $p.Value -is [PSCustomObject] -and
+            $p.Value.PSObject.Properties['utilization'] -and $null -ne $p.Value.utilization) {
+            $buckets += ,@($p.Name, $p.Value)
+        }
+    }
+
+    $RowsHost.Children.Clear()
+    $script:Rows = @()
+    $script:LoginUiShown = $false
+    if ($script:Compact) { Set-WindowWidth $CompactWidth } else { Set-WindowWidth $NormalWidth }
+    if ($buckets.Count -eq 0) { Show-Message 'Geen limiet-gegevens in het antwoord van de API.'; return }
+
+    if ($script:Compact) { $FooterText.Visibility = 'Collapsed' } else { $FooterText.Visibility = 'Visible' }
+
+    $maxPct = 0.0
+    if ($script:Compact) {
+        # Compact: alles in 1 rij met een kolom per limiet
+        $grid = New-Object Windows.Controls.Grid
+        $grid.Margin = '0,0,0,4'
+        for ($i = 0; $i -lt $buckets.Count; $i++) {
+            [void]$grid.ColumnDefinitions.Add((New-Object Windows.Controls.ColumnDefinition))
+        }
+        $col_i = 0
+        foreach ($b in $buckets) {
+            $key = $b[0]; $val = $b[1]
+            $pct = [math]::Max(0.0, [math]::Min(100.0, [double]$val.utilization))
+            if (($key -ne 'extra_usage' -or $script:CreditsInDot) -and $pct -gt $maxPct) { $maxPct = $pct }
+            $resetsAt = $null
+            if ($val.PSObject.Properties['resets_at']) { $resetsAt = Convert-ResetsAt $val.resets_at }
+
+            $col = New-Object Windows.Controls.StackPanel
+            $col.Margin = '3,0,3,0'
+            [Windows.Controls.Grid]::SetColumn($col, $col_i)
+
+            $lbl = New-TextBlock (Get-BucketLabel $key) 10 '#99FFFFFF' ''
+            $lbl.HorizontalAlignment = 'Center'
+            [void]$col.Children.Add($lbl)
+
+            $pctTb = New-TextBlock ('{0:0}%' -f $pct) 13 (Get-BarColor $pct) 'bold'
+            $pctTb.HorizontalAlignment = 'Center'
+            [void]$col.Children.Add($pctTb)
+
+            # minibalkje: vulling via star-kolommen (pct : 100-pct)
+            $track = New-Object Windows.Controls.Border
+            $track.Height = 4; $track.CornerRadius = 2; $track.Margin = '0,3,0,0'
+            $track.Background = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#26FFFFFF'))
+            $barGrid = New-Object Windows.Controls.Grid
+            $cd1 = New-Object Windows.Controls.ColumnDefinition
+            $cd1.Width = New-Object Windows.GridLength([Math]::Max($pct, 0.001), ([Windows.GridUnitType]::Star))
+            $cd2 = New-Object Windows.Controls.ColumnDefinition
+            $cd2.Width = New-Object Windows.GridLength([Math]::Max(100.0 - $pct, 0.001), ([Windows.GridUnitType]::Star))
+            [void]$barGrid.ColumnDefinitions.Add($cd1)
+            [void]$barGrid.ColumnDefinitions.Add($cd2)
+            if ($pct -gt 0) {
+                $fill = New-Object Windows.Controls.Border
+                $fill.Height = 4; $fill.CornerRadius = 2
+                $fill.Background = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString((Get-BarColor $pct)))
+                [Windows.Controls.Grid]::SetColumn($fill, 0)
+                [void]$barGrid.Children.Add($fill)
+            }
+            $track.Child = $barGrid
+            [void]$col.Children.Add($track)
+
+            # details in tooltip
+            $tip = Get-FullBucketLabel $key
+            $cdText = Format-Countdown $resetsAt
+            if ($cdText) { $tip = $tip + ' - ' + $cdText }
+            $col.ToolTip = $tip
+
+            [void]$grid.Children.Add($col)
+            $col_i++
+        }
+        [void]$RowsHost.Children.Add($grid)
+    } else {
+        $trackWidth = Get-TrackWidth
+        foreach ($b in $buckets) {
+            $key = $b[0]; $val = $b[1]
+            $pct = [math]::Max(0.0, [math]::Min(100.0, [double]$val.utilization))
+            if (($key -ne 'extra_usage' -or $script:CreditsInDot) -and $pct -gt $maxPct) { $maxPct = $pct }
+            $resetsAt = $null
+            if ($val.PSObject.Properties['resets_at']) { $resetsAt = Convert-ResetsAt $val.resets_at }
+
+            $rowPanel = New-Object Windows.Controls.StackPanel
+            $rowPanel.Margin = '0,0,0,9'
+
+            # regel 1: label + percentage
+            $head = New-Object Windows.Controls.DockPanel
+            $pctTb = New-TextBlock ('{0:0}%' -f $pct) 12 (Get-BarColor $pct) 'bold'
+            [Windows.Controls.DockPanel]::SetDock($pctTb, 'Right')
+            [void]$head.Children.Add($pctTb)
+            [void]$head.Children.Add((New-TextBlock (Get-BucketLabel $key) 11.5 '#DDDDDD' ''))
+            [void]$rowPanel.Children.Add($head)
+
+            # regel 2: voortgangsbalk
+            $track = New-Object Windows.Controls.Border
+            $track.Height = 6; $track.CornerRadius = 3; $track.Margin = '0,4,0,3'
+            $track.Background = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#26FFFFFF'))
+            $fill = New-Object Windows.Controls.Border
+            $fill.Height = 6; $fill.CornerRadius = 3; $fill.HorizontalAlignment = 'Left'
+            $w = ($pct / 100.0) * $trackWidth
+            if ($pct -gt 0 -and $w -lt 6) { $w = 6 }
+            $fill.Width = $w
+            $fill.Background = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString((Get-BarColor $pct)))
+            $track.Child = $fill
+            [void]$rowPanel.Children.Add($track)
+
+            # regel 3: reset-countdown
+            $resetTb = New-TextBlock (Format-Countdown $resetsAt) 10 '#77FFFFFF' ''
+            [void]$rowPanel.Children.Add($resetTb)
+            $script:Rows += ,@{ ResetText = $resetTb; ResetsAt = $resetsAt }
+
+            [void]$RowsHost.Children.Add($rowPanel)
+        }
+    }
+
+    if ($maxPct -ge 90)     { $StatusDot.Fill = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#F25757')) }
+    elseif ($maxPct -ge 70) { $StatusDot.Fill = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#F2A93B')) }
+    else                    { $StatusDot.Fill = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#57C77A')) }
+}
+
+function Get-ComponentStatusLabel([string]$s) {
+    switch ($s) {
+        'operational'          { return 'operationeel' }
+        'degraded_performance' { return 'verminderde prestaties' }
+        'partial_outage'       { return 'gedeeltelijke storing' }
+        'major_outage'         { return 'grote storing' }
+        'under_maintenance'    { return 'onderhoud' }
+        default                { return $s }
+    }
+}
+
+function Update-ServiceStatus {
+    $ind = $null; $desc = ''; $tip = $null
+    if ($sync.StatusJson) {
+        try {
+            $st = $sync.StatusJson | ConvertFrom-Json
+            $ind = [string]$st.status.indicator
+            $desc = [string]$st.status.description
+            $lines = New-Object System.Collections.Generic.List[string]
+            $lines.Add($desc)
+            if ($st.PSObject.Properties['components'] -and $st.components) {
+                $lines.Add('')
+                foreach ($c in $st.components) {
+                    if ($c.PSObject.Properties['group'] -and $c.group) { continue }
+                    $lines.Add(('{0}: {1}' -f $c.name, (Get-ComponentStatusLabel ([string]$c.status))))
+                }
+            }
+            if ($st.PSObject.Properties['incidents'] -and $st.incidents -and @($st.incidents).Count -gt 0) {
+                $lines.Add('')
+                $lines.Add('Actuele incidenten:')
+                foreach ($i in $st.incidents) {
+                    $lines.Add(('- {0} ({1})' -f $i.name, $i.status))
+                }
+            }
+            $lines.Add('')
+            $lines.Add('Klik om status.claude.com te openen')
+            $tip = ($lines -join [Environment]::NewLine)
+        } catch { }
+    }
+    $color = '#999999'; $text = 'Claude-status: onbekend'
+    switch ($ind) {
+        'none'        { $color = '#57C77A'; $text = 'Claude-status: operationeel' }
+        'minor'       { $color = '#F2A93B'; $text = 'Claude-status: kleine storing' }
+        'major'       { $color = '#F27B57'; $text = 'Claude-status: storing' }
+        'critical'    { $color = '#F25757'; $text = 'Claude-status: grote storing' }
+        'maintenance' { $color = '#6BA6F5'; $text = 'Claude-status: onderhoud' }
+    }
+    $SvcDot.Fill = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString($color))
+    $SvcText.Text = $text
+    if ($tip) { $StatusRow.ToolTip = $tip } elseif ($desc) { $StatusRow.ToolTip = $desc } else { $StatusRow.ToolTip = $null }
+}
+
+# --- Instellingenvenster ----------------------------------------------------
+function Import-ConfigJson([string]$text) {
+    $cfg = $text | ConvertFrom-Json   # gooit bij ongeldige JSON
+    if ($cfg.PSObject.Properties['bgIdleAlpha'])  { $script:BgIdleAlpha  = [Math]::Min(100, [Math]::Max(10, [int]$cfg.bgIdleAlpha)) }
+    if ($cfg.PSObject.Properties['bgHoverAlpha']) { $script:BgHoverAlpha = [Math]::Min(100, [Math]::Max(30, [int]$cfg.bgHoverAlpha)) }
+    if ($cfg.PSObject.Properties['showCredits'])  { $script:ShowCredits  = [bool]$cfg.showCredits }
+    if ($cfg.PSObject.Properties['creditsInDot']) { $script:CreditsInDot = [bool]$cfg.creditsInDot }
+    if ($cfg.PSObject.Properties['compact'])      { $script:Compact      = [bool]$cfg.compact }
+    if ($cfg.PSObject.Properties['userMoved'])    { $script:UserMoved    = [bool]$cfg.userMoved }
+    if ($cfg.PSObject.Properties['intervalSec']) {
+        $v = [int]$cfg.intervalSec
+        if ($v -lt 15) { $v = 15 }; if ($v -gt 3600) { $v = 3600 }
+        Set-Interval $v
+    }
+    if ($script:UserMoved -and $cfg.PSObject.Properties['left'] -and $cfg.PSObject.Properties['bottom']) {
+        $window.Left = [double]$cfg.left
+        $script:AnchorBottom = [double]$cfg.bottom
+        $window.Top = $script:AnchorBottom - $window.ActualHeight
+    }
+    Update-BgColors
+    Apply-CompactMode
+    if ($script:LastJson -and -not $script:LoginUiShown) { try { Render-Usage $script:LastJson } catch { } }
+    Save-Settings
+}
+
+function Sync-SettingsUI {
+    if (-not $script:SettingsWin) { return }
+    $script:SettingsLoading = $true
+    try {
+        $script:Set_SldIdle.Value = $script:BgIdleAlpha
+        $script:Set_SldHover.Value = $script:BgHoverAlpha
+        $script:Set_LblIdle.Text = ('{0}%' -f [int]$script:BgIdleAlpha)
+        $script:Set_LblHover.Text = ('{0}%' -f [int]$script:BgHoverAlpha)
+        $script:Set_ChkCompact.IsChecked = [bool]$script:Compact
+        $script:Set_ChkShowCredits.IsChecked = [bool]$script:ShowCredits
+        $script:Set_ChkCreditsDot.IsChecked = [bool]$script:CreditsInDot
+        $cur = [int]$sync.IntervalSec
+        $found = $false
+        foreach ($item in $script:Set_CmbInterval.Items) {
+            if ([int]$item.Tag -eq $cur) { $script:Set_CmbInterval.SelectedItem = $item; $found = $true; break }
+        }
+        if (-not $found) { $script:Set_CmbInterval.SelectedIndex = -1 }
+    } finally {
+        $script:SettingsLoading = $false
+    }
+}
+
+function Show-SettingsWindow {
+    if ($script:SettingsWin -and $script:SettingsWin.IsVisible) { [void]$script:SettingsWin.Activate(); return }
+    [xml]$sxaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Claude usage - instellingen" Width="400" SizeToContent="Height"
+        WindowStyle="SingleBorderWindow" ResizeMode="NoResize" Topmost="True"
+        ShowInTaskbar="False" Background="#1E1F26">
+  <StackPanel Margin="16,14,16,14">
+    <TextBlock Text="Ververs-interval" Foreground="#DDDDDD" FontWeight="SemiBold"/>
+    <ComboBox x:Name="CmbInterval" Margin="0,6,0,14" Width="200" HorizontalAlignment="Left"/>
+
+    <TextBlock Text="Dekking in rust" Foreground="#DDDDDD" FontWeight="SemiBold"/>
+    <DockPanel Margin="0,6,0,10">
+      <TextBlock x:Name="LblIdle" DockPanel.Dock="Right" Foreground="#AAAAAA" Width="40" TextAlignment="Right"/>
+      <Slider x:Name="SldIdle" Minimum="10" Maximum="100" TickFrequency="5" IsSnapToTickEnabled="True"/>
+    </DockPanel>
+
+    <TextBlock Text="Dekking bij hover" Foreground="#DDDDDD" FontWeight="SemiBold"/>
+    <DockPanel Margin="0,6,0,14">
+      <TextBlock x:Name="LblHover" DockPanel.Dock="Right" Foreground="#AAAAAA" Width="40" TextAlignment="Right"/>
+      <Slider x:Name="SldHover" Minimum="30" Maximum="100" TickFrequency="5" IsSnapToTickEnabled="True"/>
+    </DockPanel>
+
+    <CheckBox x:Name="ChkCompact" Content="Compacte weergave" Foreground="#DDDDDD" Margin="0,0,0,8"/>
+    <CheckBox x:Name="ChkShowCredits" Content="Extra usage (credits)-balk tonen" Foreground="#DDDDDD" Margin="0,0,0,8"/>
+    <CheckBox x:Name="ChkCreditsDot" Content="Credits meetellen in het statusbolletje" Foreground="#DDDDDD" Margin="0,0,0,14"/>
+
+    <TextBlock Text="Config (JSON)" Foreground="#DDDDDD" FontWeight="SemiBold"/>
+    <TextBlock Text="Kopieer de huidige config, of plak hier een (AI-gegenereerde) config en importeer."
+               Foreground="#88FFFFFF" FontSize="11" TextWrapping="Wrap" Margin="0,2,0,6"/>
+    <TextBox x:Name="TxtConfig" Height="130" AcceptsReturn="True" TextWrapping="Wrap"
+             VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="11"
+             Background="#26FFFFFF" Foreground="#EDEDED" BorderBrush="#44FFFFFF"/>
+    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+      <Button x:Name="BtnCopy" Content="Huidige config kopieren" Margin="0,0,8,0" Padding="10,5"/>
+      <Button x:Name="BtnImport" Content="Importeren" Padding="10,5"/>
+    </StackPanel>
+    <TextBlock x:Name="LblStatus" Foreground="#F2A93B" Margin="0,8,0,0" TextWrapping="Wrap" Text=""/>
+  </StackPanel>
+</Window>
+"@
+    $reader2 = New-Object System.Xml.XmlNodeReader $sxaml
+    $win = [Windows.Markup.XamlReader]::Load($reader2)
+    $script:SettingsWin        = $win
+    $script:Set_CmbInterval    = $win.FindName('CmbInterval')
+    $script:Set_SldIdle        = $win.FindName('SldIdle')
+    $script:Set_LblIdle        = $win.FindName('LblIdle')
+    $script:Set_SldHover       = $win.FindName('SldHover')
+    $script:Set_LblHover       = $win.FindName('LblHover')
+    $script:Set_ChkCompact     = $win.FindName('ChkCompact')
+    $script:Set_ChkShowCredits = $win.FindName('ChkShowCredits')
+    $script:Set_ChkCreditsDot  = $win.FindName('ChkCreditsDot')
+    $script:Set_TxtConfig      = $win.FindName('TxtConfig')
+    $script:Set_BtnCopy        = $win.FindName('BtnCopy')
+    $script:Set_BtnImport      = $win.FindName('BtnImport')
+    $script:Set_LblStatus      = $win.FindName('LblStatus')
+
+    foreach ($opt in @(30, 60, 120, 300)) {
+        $item = New-Object Windows.Controls.ComboBoxItem
+        $item.Content = Format-IntervalLabel $opt
+        $item.Tag = $opt
+        [void]$script:Set_CmbInterval.Items.Add($item)
+    }
+
+    $script:Set_CmbInterval.Add_SelectionChanged({
+        if ($script:SettingsLoading) { return }
+        $sel = $script:Set_CmbInterval.SelectedItem
+        if ($sel) { Set-Interval ([int]$sel.Tag) }
+    })
+    $script:Set_SldIdle.Add_ValueChanged({
+        if ($script:SettingsLoading) { return }
+        $script:BgIdleAlpha = [int]$script:Set_SldIdle.Value
+        $script:Set_LblIdle.Text = ('{0}%' -f $script:BgIdleAlpha)
+        Update-BgColors
+        Save-Settings
+    })
+    $script:Set_SldHover.Add_ValueChanged({
+        if ($script:SettingsLoading) { return }
+        $script:BgHoverAlpha = [int]$script:Set_SldHover.Value
+        $script:Set_LblHover.Text = ('{0}%' -f $script:BgHoverAlpha)
+        Update-BgColors
+        Save-Settings
+    })
+    $script:Set_ChkCompact.Add_Click({
+        if ($script:SettingsLoading) { return }
+        $script:Compact = [bool]$script:Set_ChkCompact.IsChecked
+        Apply-CompactMode
+        Save-Settings
+    })
+    $script:Set_ChkShowCredits.Add_Click({
+        if ($script:SettingsLoading) { return }
+        $script:ShowCredits = [bool]$script:Set_ChkShowCredits.IsChecked
+        if ($script:LastJson -and -not $script:LoginUiShown) { try { Render-Usage $script:LastJson } catch { } }
+        Save-Settings
+    })
+    $script:Set_ChkCreditsDot.Add_Click({
+        if ($script:SettingsLoading) { return }
+        $script:CreditsInDot = [bool]$script:Set_ChkCreditsDot.IsChecked
+        if ($script:LastJson -and -not $script:LoginUiShown) { try { Render-Usage $script:LastJson } catch { } }
+        Save-Settings
+    })
+    $script:Set_BtnCopy.Add_Click({
+        try {
+            $json = Get-ConfigJson
+            $script:Set_TxtConfig.Text = $json
+            [Windows.Clipboard]::SetText($json)
+            $script:Set_LblStatus.Text = 'Huidige config staat in het tekstvak en op het klembord.'
+        } catch {
+            $script:Set_LblStatus.Text = 'Kopieren mislukt: ' + $_.Exception.Message
+        }
+    })
+    $script:Set_BtnImport.Add_Click({
+        try {
+            if (-not $script:Set_TxtConfig.Text.Trim()) { $script:Set_LblStatus.Text = 'Plak eerst een config in het tekstvak.'; return }
+            Import-ConfigJson $script:Set_TxtConfig.Text
+            Sync-SettingsUI
+            $script:Set_LblStatus.Text = 'Config geimporteerd en toegepast.'
+        } catch {
+            $m = $_.Exception.Message
+            if ($m.Length -gt 140) { $m = $m.Substring(0, 140) + '...' }
+            $script:Set_LblStatus.Text = 'Ongeldige config: ' + $m
+        }
+    })
+    $win.Add_Closed({ $script:SettingsWin = $null })
+
+    $script:Set_TxtConfig.Text = Get-ConfigJson
+    Sync-SettingsUI
+    $win.Show()
+}
+
+function Set-DefaultPosition {
+    $wa = [Windows.SystemParameters]::WorkArea
+    $script:AnchorBottom = $wa.Bottom - 16
+    $window.Left = $wa.Right - $window.Width - 16
+    $window.Top  = $script:AnchorBottom - $window.ActualHeight
+}
+
+function Apply-CompactMode {
+    if ($script:Compact) {
+        Set-WindowWidth $CompactWidth
+        $CompactBtn.Content = [string][char]0xE70D
+        $CompactBtn.ToolTip = 'Volledige weergave'
+    } else {
+        Set-WindowWidth $NormalWidth
+        $CompactBtn.Content = [string][char]0xE70E
+        $CompactBtn.ToolTip = 'Compacte weergave'
+    }
+    if ($script:LastJson -and -not $script:LoginUiShown) {
+        try { Render-Usage $script:LastJson } catch { }
+    }
+}
+
+# --- Timer: verwerkt worker-resultaten + countdowns -----------------------
+$timer = New-Object Windows.Threading.DispatcherTimer
+$timer.Interval = [TimeSpan]::FromSeconds(1)
+$timer.Add_Tick({
+    if ($sync.Fresh) {
+        $sync.Fresh = $false
+        if ($sync.Error) {
+            $StatusDot.Fill = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#F25757'))
+            if ($sync.Error -eq 'NO_TOKEN') {
+                Show-LoginUI
+                $FooterText.Text = 'Wachten op login...'
+            } else {
+                $errText = [string]$sync.Error
+                if ($errText.Length -gt 160) { $errText = $errText.Substring(0, 160) + '...' }
+                $FooterText.Text = 'Fout: ' + $errText
+            }
+        } elseif ($sync.Json) {
+            try {
+                $script:LastJson = $sync.Json
+                Render-Usage $sync.Json
+                $FooterText.Text = 'Bijgewerkt ' + $sync.Updated.ToString('HH:mm:ss') +
+                    ' - elke ' + (Format-IntervalLabel ([int]$sync.IntervalSec))
+            } catch {
+                $FooterText.Text = 'Fout bij verwerken: ' + $_.Exception.Message
+            }
+        }
+        Update-ServiceStatus
+    } else {
+        foreach ($row in $script:Rows) {
+            if ($row.ResetsAt) { $row.ResetText.Text = Format-Countdown $row.ResetsAt }
+        }
+    }
+})
+
+# --- Vensterinteractie -----------------------------------------------------
+$RootBorder.Add_MouseLeftButtonDown({
+    try {
+        $oldLeft = $window.Left; $oldTop = $window.Top
+        $window.DragMove()
+        # alleen als er echt gesleept is (niet bij een gewone klik)
+        if ([Math]::Abs($window.Left - $oldLeft) -gt 2 -or [Math]::Abs($window.Top - $oldTop) -gt 2) {
+            $script:UserMoved = $true
+            $script:AnchorBottom = $window.Top + $window.ActualHeight
+            Save-Settings
+        }
+    } catch { }
+})
+
+$CloseBtn.Add_Click({ $window.Close() })
+
+$CompactBtn.Add_Click({
+    $script:Compact = -not $script:Compact
+    Apply-CompactMode
+    Save-Settings
+})
+
+$SyncBtn.Add_Click({
+    $FooterText.Text = 'Verversen...'
+    $sync.Force = $true
+})
+
+$GearBtn.Add_Click({ Show-SettingsWindow })
+
+# Statusregel: klik opent de statuspagina (en blokkeert het venster-slepen)
+$StatusRow.Cursor = 'Hand'
+[Windows.Controls.ToolTipService]::SetShowDuration($StatusRow, 60000)
+[Windows.Controls.ToolTipService]::SetInitialShowDelay($StatusRow, 250)
+$StatusRow.Add_MouseLeftButtonDown({ param($s, $e) $e.Handled = $true })
+$StatusRow.Add_MouseLeftButtonUp({ try { Start-Process 'https://status.claude.com' } catch { } })
+
+function Format-IntervalLabel([int]$s) {
+    if ($s -lt 60) { return "$s seconden" }
+    if ($s -eq 60) { return '1 minuut' }
+    return ('{0} minuten' -f [int]($s / 60))
+}
+
+function Set-Interval([int]$sec) {
+    $sync.IntervalSec = $sec
+    foreach ($k in @($script:IntervalItems.Keys)) {
+        $script:IntervalItems[$k].IsChecked = ($k -eq $sec)
+    }
+    Save-Settings
+    $sync.Force = $true
+}
+
+$menu = New-Object Windows.Controls.ContextMenu
+$miRefresh = New-Object Windows.Controls.MenuItem; $miRefresh.Header = 'Nu verversen'
+$miRefresh.Add_Click({ $sync.Force = $true })
+
+$miInterval = New-Object Windows.Controls.MenuItem; $miInterval.Header = 'Ververs-interval'
+$script:IntervalItems = @{}
+foreach ($opt in @(30, 60, 120, 300)) {
+    $mi = New-Object Windows.Controls.MenuItem
+    $mi.Header = Format-IntervalLabel $opt
+    $mi.IsCheckable = $true
+    $mi.Tag = $opt
+    $mi.IsChecked = ($opt -eq $IntervalSec)
+    $mi.Add_Click({ param($s, $e) Set-Interval ([int]$s.Tag) })
+    $script:IntervalItems[$opt] = $mi
+    [void]$miInterval.Items.Add($mi)
+}
+
+$miSettings = New-Object Windows.Controls.MenuItem; $miSettings.Header = 'Instellingen...'
+$miSettings.Add_Click({ Show-SettingsWindow })
+$miReset = New-Object Windows.Controls.MenuItem; $miReset.Header = 'Terug naar rechtsonder'
+$miReset.Add_Click({ $script:UserMoved = $false; Set-DefaultPosition; Save-Settings })
+$miStatus = New-Object Windows.Controls.MenuItem; $miStatus.Header = 'Statuspagina openen'
+$miStatus.Add_Click({ try { Start-Process 'https://status.claude.com' } catch { } })
+$miExit = New-Object Windows.Controls.MenuItem; $miExit.Header = 'Afsluiten'
+$miExit.Add_Click({ $window.Close() })
+[void]$menu.Items.Add($miRefresh)
+[void]$menu.Items.Add($miInterval)
+[void]$menu.Items.Add($miSettings)
+[void]$menu.Items.Add($miReset)
+[void]$menu.Items.Add($miStatus)
+[void]$menu.Items.Add((New-Object Windows.Controls.Separator))
+[void]$menu.Items.Add($miExit)
+$RootBorder.ContextMenu = $menu
+
+# Bij hoogte-wijziging (SizeToContent) de onderkant verankerd houden
+$window.Add_SizeChanged({
+    param($s, $e)
+    if ($script:AnchorBottom -gt 0) {
+        $window.Top = $script:AnchorBottom - $e.NewSize.Height
+    }
+})
+
+$window.Add_ContentRendered({
+    Apply-CompactMode
+    if ($Settings -and $script:UserMoved -and
+        $Settings.PSObject.Properties['left'] -and $Settings.PSObject.Properties['bottom']) {
+        $vl = [Windows.SystemParameters]::VirtualScreenLeft
+        $vt = [Windows.SystemParameters]::VirtualScreenTop
+        $vw = [Windows.SystemParameters]::VirtualScreenWidth
+        $vh = [Windows.SystemParameters]::VirtualScreenHeight
+        if ($Settings.left -ge $vl -and $Settings.left -lt ($vl + $vw) -and
+            $Settings.bottom -gt $vt -and $Settings.bottom -le ($vt + $vh)) {
+            $window.Left = [double]$Settings.left
+            $script:AnchorBottom = [double]$Settings.bottom
+            $window.Top = $script:AnchorBottom - $window.ActualHeight
+        } else {
+            Set-DefaultPosition
+        }
+    } else {
+        Set-DefaultPosition
+    }
+
+    # Niet in Alt-Tab tonen (toolwindow); wel activeerbaar i.v.m. login-invoerveld
+    try {
+        Add-Type -Namespace Native -Name Win32 -MemberDefinition @'
+[DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+[DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+'@
+        $hwnd = (New-Object Windows.Interop.WindowInteropHelper($window)).Handle
+        $exStyle = [Native.Win32]::GetWindowLong($hwnd, -20)
+        [void][Native.Win32]::SetWindowLong($hwnd, -20, $exStyle -bor 0x80)
+    } catch { }
+
+    $timer.Start()
+})
+
+$window.Add_Closed({
+    Save-Settings
+    $sync.Stop = $true
+    $timer.Stop()
+})
+
+# Debug: self-render van de UI naar PNG (onafhankelijk van DWM/PrintWindow)
+if ($DumpPng) {
+    $script:DumpTimer = New-Object Windows.Threading.DispatcherTimer
+    $script:DumpTimer.Interval = [TimeSpan]::FromSeconds(8)
+    $script:DumpTimer.Add_Tick({
+        $script:DumpTimer.Stop()
+        try {
+            $w = [int][Math]::Ceiling($RootBorder.ActualWidth)
+            $h = [int][Math]::Ceiling($RootBorder.ActualHeight)
+            $rtb = New-Object Windows.Media.Imaging.RenderTargetBitmap($w, $h, 96, 96, ([Windows.Media.PixelFormats]::Pbgra32))
+            $rtb.Render($RootBorder)
+            $png = New-Object Windows.Media.Imaging.PngBitmapEncoder
+            $png.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($rtb))
+            $fs = [System.IO.File]::Create($DumpPng)
+            $png.Save($fs)
+            $fs.Close()
+        } catch { }
+    })
+    $script:DumpTimer.Start()
+}
+
+[void]$window.ShowDialog()
+
+# --- Opruimen ---------------------------------------------------------------
+$sync.Stop = $true
+try { $worker.Stop() } catch { }
+try { $worker.Dispose() } catch { }
+try { $runspace.Close() } catch { }
+try { $mutex.ReleaseMutex() } catch { }
