@@ -85,6 +85,13 @@ function Load-History {
     } catch { }
 }
 
+function Write-ErrorLog([string]$where, $err) {
+    try {
+        $line = ('{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $where, $err)
+        Add-Content -Path (Join-Path $SettingsDir 'error.log') -Value $line -Encoding utf8
+    } catch { }
+}
+
 function Add-UsageHistory([string]$key, [double]$pct) {
     $t = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     if (-not $script:History.ContainsKey($key)) { $script:History[$key] = New-Object System.Collections.ArrayList }
@@ -93,7 +100,9 @@ function Add-UsageHistory([string]$key, [double]$pct) {
         if (-not (Test-Path $SettingsDir)) { New-Item -ItemType Directory -Path $SettingsDir | Out-Null }
         Add-Content -Path $HistoryFile -Encoding ascii -Value ('{0};{1};{2}' -f $t, $key,
             $pct.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture))
-    } catch { }
+    } catch {
+        Write-ErrorLog 'Add-UsageHistory' $_.Exception.Message
+    }
 }
 
 function Format-Hours([double]$h) {
@@ -1136,6 +1145,8 @@ $timer.Add_Tick({
                 $errText = [string]$sync.Error
                 if ($errText.Length -gt 160) { $errText = $errText.Substring(0, 160) + '...' }
                 $FooterText.Text = 'Fout: ' + $errText
+                $FooterText.Visibility = 'Visible'   # ook tonen in compacte weergave
+                Write-ErrorLog 'Worker' $errText
             }
         } elseif ($sync.Json) {
             try {
@@ -1145,6 +1156,7 @@ $timer.Add_Tick({
                     ' - elke ' + (Format-IntervalLabel ([int]$sync.IntervalSec))
             } catch {
                 $FooterText.Text = 'Fout bij verwerken: ' + $_.Exception.Message
+                Write-ErrorLog 'Render' ($_.Exception.Message + ' @ ' + $_.InvocationInfo.PositionMessage)
             }
         }
         Update-ServiceStatus
