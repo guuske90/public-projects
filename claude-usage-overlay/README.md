@@ -56,6 +56,19 @@ Via het tandwiel (of rechtermuisklik > Instellingen...):
 - **`Autostart inschakelen.cmd`** — zet een snelkoppeling in je opstartmap
 - **`Autostart uitschakelen.cmd`** — haalt hem weer weg
 
+## Forecast ("Tesla-modus")
+
+De overlay logt elke meting naar `%LOCALAPPDATA%\ClaudeUsageOverlay\history.csv`
+(7 dagen bewaard) en berekent daaruit je verbruikstempo. Dreigt een limiet vol te
+raken vóór de reset, dan verschijnt een waarschuwing met advies, bijvoorbeeld:
+
+> ⚠ Bij dit tempo vol over ~3u - doe ~40% rustiger
+
+- Sessielimiet: forecast na ±20 minuten meetdata (venster 1,5 uur)
+- Weeklimieten: forecast na ±2 uur meetdata (venster 36 uur)
+- In compacte weergave zie je een ⚠ bij het label; de details staan in de tooltip
+- Geen waarschuwing = je haalt de reset met het huidige tempo
+
 ## Kleuren
 
 - Groen: onder 70% verbruikt

@@ -17,7 +17,10 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
 # --- Slechts 1 instantie tegelijk ---------------------------------------
 $mutex = New-Object System.Threading.Mutex($false, 'ClaudeUsageOverlayMutex')
-if (-not $mutex.WaitOne(0, $false)) { exit }
+$mutexAcquired = $false
+try { $mutexAcquired = $mutex.WaitOne(0, $false) }
+catch [System.Threading.AbandonedMutexException] { $mutexAcquired = $true }  # vorige instantie gecrasht: overnemen
+if (-not $mutexAcquired) { exit }
 
 # --- Instellingen (positie) ----------------------------------------------
 $SettingsDir  = Join-Path $env:LOCALAPPDATA 'ClaudeUsageOverlay'
@@ -53,6 +56,92 @@ function Save-Settings {
         Get-ConfigJson | Set-Content $SettingsFile -Encoding utf8
     } catch { }
 }
+
+# --- Verbruiksgeschiedenis + forecast ("Tesla-modus") ------------------------
+$HistoryFile = Join-Path $SettingsDir 'history.csv'
+$script:History = @{}   # key -> ArrayList van @{ T = epoch-sec; P = percentage }
+
+function Load-History {
+    if (-not (Test-Path $HistoryFile)) { return }
+    $cut = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - (7 * 86400)
+    $keep = New-Object System.Collections.Generic.List[string]
+    try {
+        foreach ($line in [System.IO.File]::ReadAllLines($HistoryFile)) {
+            $parts = $line -split ';'
+            if ($parts.Count -ne 3) { continue }
+            $t = 0L
+            if (-not [long]::TryParse($parts[0], [ref]$t)) { continue }
+            if ($t -lt $cut) { continue }
+            $p = 0.0
+            if (-not [double]::TryParse($parts[2], [Globalization.NumberStyles]::Float,
+                    [Globalization.CultureInfo]::InvariantCulture, [ref]$p)) { continue }
+            $key = $parts[1]
+            if (-not $script:History.ContainsKey($key)) { $script:History[$key] = New-Object System.Collections.ArrayList }
+            [void]$script:History[$key].Add(@{ T = $t; P = $p })
+            $keep.Add($line)
+        }
+        [System.IO.File]::WriteAllLines($HistoryFile, $keep)
+    } catch { }
+}
+
+function Add-UsageHistory([string]$key, [double]$pct) {
+    $t = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if (-not $script:History.ContainsKey($key)) { $script:History[$key] = New-Object System.Collections.ArrayList }
+    [void]$script:History[$key].Add(@{ T = $t; P = $pct })
+    try {
+        if (-not (Test-Path $SettingsDir)) { New-Item -ItemType Directory -Path $SettingsDir | Out-Null }
+        Add-Content -Path $HistoryFile -Encoding ascii -Value ('{0};{1};{2}' -f $t, $key,
+            $pct.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture))
+    } catch { }
+}
+
+function Format-Hours([double]$h) {
+    if ($h -lt 1) { return ('{0}m' -f [int][Math]::Round($h * 60)) }
+    if ($h -lt 24) { return ('{0:0.#}u' -f $h) }
+    return ('{0}d {1}u' -f [int][Math]::Floor($h / 24), [int][Math]::Round($h % 24))
+}
+
+# Schat op basis van het recente tempo of de limiet voor de reset vol raakt.
+# Geeft $null terug als er geen risico is of nog te weinig meetdata.
+function Get-Forecast([string]$key, [double]$pctNow, $resetsAt) {
+    if ($null -eq $resetsAt) { return $null }
+    if (-not $script:History.ContainsKey($key)) { return $null }
+    $list = $script:History[$key]
+    if ($list.Count -lt 3) { return $null }
+
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if ($key -match 'session|five_hour') { $windowSec = 5400; $minSpanSec = 1200 }   # 1,5u venster, min 20 min data
+    else { $windowSec = 129600; $minSpanSec = 7200 }                                 # 36u venster, min 2u data
+
+    # zoek het oudste bruikbare meetpunt: binnen het venster en na de laatste reset-dip
+    $old = $null
+    $newerP = $pctNow
+    for ($i = $list.Count - 1; $i -ge 0; $i--) {
+        $s = $list[$i]
+        if (($now - $s.T) -gt $windowSec) { break }
+        if ($s.P -gt ($newerP + 5)) { break }   # ouder punt ligt hoger: er zat een reset tussen
+        $old = $s
+        $newerP = $s.P
+    }
+    if ($null -eq $old) { return $null }
+    $spanSec = $now - $old.T
+    if ($spanSec -lt $minSpanSec) { return $null }
+
+    $ratePerHour = ($pctNow - $old.P) / ($spanSec / 3600.0)
+    if ($ratePerHour -le 0.2) { return $null }
+
+    $resetH = ($resetsAt - [DateTimeOffset]::Now).TotalHours
+    if ($resetH -le 0.1) { return $null }
+    $etaH = (100.0 - $pctNow) / $ratePerHour
+    if ($etaH -ge $resetH) { return $null }   # huidige tempo haalt de reset: geen melding
+
+    $allowedRate = (100.0 - $pctNow) / $resetH
+    $slowdown = [int][Math]::Round((1.0 - ($allowedRate / $ratePerHour)) * 100)
+    if ($slowdown -lt 5) { return $null }
+    return @{ EtaH = $etaH; Slowdown = $slowdown }
+}
+
+Load-History
 
 # --- Gedeelde staat met achtergrond-worker -------------------------------
 $sync = [hashtable]::Synchronized(@{
@@ -287,20 +376,17 @@ function Get-FullBucketLabel([string]$key) {
     }
 }
 
-function Get-BucketLabel([string]$key) {
-    if ($script:Compact) {
-        switch ($key) {
-            'five_hour'            { return 'Sessie' }
-            'seven_day'            { return 'Week' }
-            'seven_day_fable'      { return 'Fable' }
-            'seven_day_sonnet'     { return 'Sonnet' }
-            'seven_day_opus'       { return 'Opus' }
-            'seven_day_oauth_apps' { return 'Apps' }
-            'extra_usage'          { return 'Credits' }
-            default                { return ($key -replace '_', ' ') }
-        }
+function Get-ShortBucketLabel([string]$key) {
+    switch ($key) {
+        'five_hour'            { return 'Sessie' }
+        'seven_day'            { return 'Week' }
+        'seven_day_fable'      { return 'Fable' }
+        'seven_day_sonnet'     { return 'Sonnet' }
+        'seven_day_opus'       { return 'Opus' }
+        'seven_day_oauth_apps' { return 'Apps' }
+        'extra_usage'          { return 'Credits' }
+        default                { return ($key -replace '_', ' ') }
     }
-    return Get-FullBucketLabel $key
 }
 
 function Convert-ResetsAt($value) {
@@ -499,22 +585,67 @@ function Show-LoginUI {
     [void]$RowsHost.Children.Add($status)
 }
 
-function Render-Usage([string]$json) {
+function Render-Usage([string]$json, [bool]$record = $false) {
     $data = $json | ConvertFrom-Json
-    $order = @('five_hour', 'seven_day', 'seven_day_sonnet', 'seven_day_opus', 'seven_day_oauth_apps')
     $buckets = @()
-    foreach ($key in $order) {
-        $p = $data.PSObject.Properties[$key]
-        if ($p -and $p.Value -and $p.Value.PSObject.Properties['utilization'] -and $null -ne $p.Value.utilization) {
-            $buckets += ,@($key, $p.Value)
+
+    if ($data.PSObject.Properties['limits'] -and $data.limits) {
+        # Nieuw API-formaat: limits-array, incl. modelspecifieke weeklimieten (bijv. Fable)
+        foreach ($lim in @($data.limits)) {
+            if (-not $lim -or $null -eq $lim.percent) { continue }
+            $kind = [string]$lim.kind
+            $label = ($kind -replace '_', ' '); $short = $label
+            if ($kind -eq 'session') { $label = 'Sessie (5 uur)'; $short = 'Sessie' }
+            elseif ($kind -eq 'weekly_all') { $label = 'Week - alle modellen'; $short = 'Week' }
+            $bKey = $kind
+            if ($kind -eq 'weekly_scoped') {
+                $name = 'model'
+                if ($lim.PSObject.Properties['scope'] -and $lim.scope -and $lim.scope.model -and $lim.scope.model.display_name) {
+                    $name = [string]$lim.scope.model.display_name
+                }
+                $label = "Week - $name"; $short = $name
+                $bKey = 'weekly_' + ($name.ToLower() -replace '[^a-z0-9]', '_')
+            }
+            $resetsAt = $null
+            if ($lim.PSObject.Properties['resets_at']) { $resetsAt = Convert-ResetsAt $lim.resets_at }
+            $buckets += ,@{ Key = $bKey; Label = $label; LabelCompact = $short; Pct = [double]$lim.percent; ResetsAt = $resetsAt; Extra = $null }
+        }
+    } else {
+        # Oud formaat: losse buckets
+        $order = @('five_hour', 'seven_day', 'seven_day_sonnet', 'seven_day_opus', 'seven_day_oauth_apps')
+        $keys = @()
+        foreach ($key in $order) {
+            $p = $data.PSObject.Properties[$key]
+            if ($p -and $p.Value -and $p.Value.PSObject.Properties['utilization'] -and $null -ne $p.Value.utilization) { $keys += $key }
+        }
+        foreach ($p in $data.PSObject.Properties) {
+            if ($p.Name -eq 'extra_usage' -or $order -contains $p.Name) { continue }
+            if ($p.Value -is [PSCustomObject] -and $p.Value.PSObject.Properties['utilization'] -and $null -ne $p.Value.utilization) { $keys += $p.Name }
+        }
+        foreach ($key in $keys) {
+            $val = $data.PSObject.Properties[$key].Value
+            $resetsAt = $null
+            if ($val.PSObject.Properties['resets_at']) { $resetsAt = Convert-ResetsAt $val.resets_at }
+            $buckets += ,@{ Key = $key; Label = (Get-FullBucketLabel $key); LabelCompact = (Get-ShortBucketLabel $key); Pct = [double]$val.utilization; ResetsAt = $resetsAt; Extra = $null }
         }
     }
-    foreach ($p in $data.PSObject.Properties) {
-        if ($p.Name -eq 'extra_usage' -and -not $script:ShowCredits) { continue }
-        if ($order -notcontains $p.Name -and $p.Value -is [PSCustomObject] -and
-            $p.Value.PSObject.Properties['utilization'] -and $null -ne $p.Value.utilization) {
-            $buckets += ,@($p.Name, $p.Value)
+
+    # Credits (extra usage) als aparte balk, met bedrag als de API dat meegeeft
+    if ($script:ShowCredits -and $data.PSObject.Properties['extra_usage'] -and $data.extra_usage -and
+        $data.extra_usage.PSObject.Properties['utilization'] -and $null -ne $data.extra_usage.utilization) {
+        $extraInfo = $null
+        if ($data.PSObject.Properties['spend'] -and $data.spend -and $data.spend.used -and $data.spend.limit) {
+            try {
+                $usedAmt = $data.spend.used.amount_minor / [math]::Pow(10, $data.spend.used.exponent)
+                $limAmt  = $data.spend.limit.amount_minor / [math]::Pow(10, $data.spend.limit.exponent)
+                $extraInfo = ('{0:0.00} van {1:0.00} {2}' -f $usedAmt, $limAmt, [string]$data.spend.used.currency)
+            } catch { $extraInfo = $null }
         }
+        $buckets += ,@{ Key = 'extra_usage'; Label = 'Extra usage (credits)'; LabelCompact = 'Credits'; Pct = [double]$data.extra_usage.utilization; ResetsAt = $null; Extra = $extraInfo }
+    }
+
+    if ($record) {
+        foreach ($b in $buckets) { Add-UsageHistory ([string]$b.Key) ([double]$b.Pct) }
     }
 
     $RowsHost.Children.Clear()
@@ -535,17 +666,16 @@ function Render-Usage([string]$json) {
         }
         $col_i = 0
         foreach ($b in $buckets) {
-            $key = $b[0]; $val = $b[1]
-            $pct = [math]::Max(0.0, [math]::Min(100.0, [double]$val.utilization))
+            $key = [string]$b.Key
+            $pct = [math]::Max(0.0, [math]::Min(100.0, [double]$b.Pct))
             if (($key -ne 'extra_usage' -or $script:CreditsInDot) -and $pct -gt $maxPct) { $maxPct = $pct }
-            $resetsAt = $null
-            if ($val.PSObject.Properties['resets_at']) { $resetsAt = Convert-ResetsAt $val.resets_at }
+            $resetsAt = $b.ResetsAt
 
             $col = New-Object Windows.Controls.StackPanel
             $col.Margin = '3,0,3,0'
             [Windows.Controls.Grid]::SetColumn($col, $col_i)
 
-            $lbl = New-TextBlock (Get-BucketLabel $key) 10 '#99FFFFFF' ''
+            $lbl = New-TextBlock ([string]$b.LabelCompact) 10 '#99FFFFFF' ''
             $lbl.HorizontalAlignment = 'Center'
             [void]$col.Children.Add($lbl)
 
@@ -574,10 +704,20 @@ function Render-Usage([string]$json) {
             $track.Child = $barGrid
             [void]$col.Children.Add($track)
 
+            # forecast: waarschuwen als de limiet voor de reset vol dreigt te raken
+            $fc = $null
+            if ($key -ne 'extra_usage') { $fc = Get-Forecast $key $pct $resetsAt }
+            if ($fc) { $lbl.Text = $lbl.Text + ' ' + [char]0x26A0 }
+
             # details in tooltip
-            $tip = Get-FullBucketLabel $key
+            $tip = [string]$b.Label
             $cdText = Format-Countdown $resetsAt
             if ($cdText) { $tip = $tip + ' - ' + $cdText }
+            if ($b.Extra) { $tip = $tip + ' - ' + $b.Extra }
+            if ($fc) {
+                $tip = $tip + [Environment]::NewLine +
+                    ('Bij dit tempo vol over ~{0} - doe ~{1}% rustiger om de reset te halen' -f (Format-Hours $fc.EtaH), $fc.Slowdown)
+            }
             $col.ToolTip = $tip
 
             [void]$grid.Children.Add($col)
@@ -587,11 +727,10 @@ function Render-Usage([string]$json) {
     } else {
         $trackWidth = Get-TrackWidth
         foreach ($b in $buckets) {
-            $key = $b[0]; $val = $b[1]
-            $pct = [math]::Max(0.0, [math]::Min(100.0, [double]$val.utilization))
+            $key = [string]$b.Key
+            $pct = [math]::Max(0.0, [math]::Min(100.0, [double]$b.Pct))
             if (($key -ne 'extra_usage' -or $script:CreditsInDot) -and $pct -gt $maxPct) { $maxPct = $pct }
-            $resetsAt = $null
-            if ($val.PSObject.Properties['resets_at']) { $resetsAt = Convert-ResetsAt $val.resets_at }
+            $resetsAt = $b.ResetsAt
 
             $rowPanel = New-Object Windows.Controls.StackPanel
             $rowPanel.Margin = '0,0,0,9'
@@ -601,7 +740,7 @@ function Render-Usage([string]$json) {
             $pctTb = New-TextBlock ('{0:0}%' -f $pct) 12 (Get-BarColor $pct) 'bold'
             [Windows.Controls.DockPanel]::SetDock($pctTb, 'Right')
             [void]$head.Children.Add($pctTb)
-            [void]$head.Children.Add((New-TextBlock (Get-BucketLabel $key) 11.5 '#DDDDDD' ''))
+            [void]$head.Children.Add((New-TextBlock ([string]$b.Label) 11.5 '#DDDDDD' ''))
             [void]$rowPanel.Children.Add($head)
 
             # regel 2: voortgangsbalk
@@ -617,10 +756,24 @@ function Render-Usage([string]$json) {
             $track.Child = $fill
             [void]$rowPanel.Children.Add($track)
 
-            # regel 3: reset-countdown
-            $resetTb = New-TextBlock (Format-Countdown $resetsAt) 10 '#77FFFFFF' ''
+            # regel 3: reset-countdown (bij credits: het bedrag)
+            $lineText = Format-Countdown $resetsAt
+            if ($b.Extra) {
+                if ($lineText) { $lineText = [string]$b.Extra + ' - ' + $lineText } else { $lineText = [string]$b.Extra }
+            }
+            $resetTb = New-TextBlock $lineText 10 '#77FFFFFF' ''
             [void]$rowPanel.Children.Add($resetTb)
             $script:Rows += ,@{ ResetText = $resetTb; ResetsAt = $resetsAt }
+
+            # regel 4: forecast-waarschuwing als de limiet voor de reset vol dreigt te raken
+            if ($key -ne 'extra_usage') {
+                $fc = Get-Forecast $key $pct $resetsAt
+                if ($fc) {
+                    $warnTb = New-TextBlock (('{0} Bij dit tempo vol over ~{1} - doe ~{2}% rustiger' -f [char]0x26A0, (Format-Hours $fc.EtaH), $fc.Slowdown)) 10 '#F2A93B' ''
+                    $warnTb.TextWrapping = 'Wrap'
+                    [void]$rowPanel.Children.Add($warnTb)
+                }
+            }
 
             [void]$RowsHost.Children.Add($rowPanel)
         }
@@ -644,6 +797,7 @@ function Get-ComponentStatusLabel([string]$s) {
 
 function Update-ServiceStatus {
     $ind = $null; $desc = ''; $tip = $null
+    $nBad = 0; $nMajor = 0   # eigen telling per component; Anthropics eigen 'indicator' onderschat vaak
     if ($sync.StatusJson) {
         try {
             $st = $sync.StatusJson | ConvertFrom-Json
@@ -655,7 +809,10 @@ function Update-ServiceStatus {
                 $lines.Add('')
                 foreach ($c in $st.components) {
                     if ($c.PSObject.Properties['group'] -and $c.group) { continue }
-                    $lines.Add(('{0}: {1}' -f $c.name, (Get-ComponentStatusLabel ([string]$c.status))))
+                    $cs = [string]$c.status
+                    if ($cs -eq 'major_outage') { $nMajor++; $nBad++ }
+                    elseif ($cs -eq 'partial_outage' -or $cs -eq 'degraded_performance') { $nBad++ }
+                    $lines.Add(('{0}: {1}' -f $c.name, (Get-ComponentStatusLabel $cs)))
                 }
             }
             if ($st.PSObject.Properties['incidents'] -and $st.incidents -and @($st.incidents).Count -gt 0) {
@@ -670,14 +827,24 @@ function Update-ServiceStatus {
             $tip = ($lines -join [Environment]::NewLine)
         } catch { }
     }
+
     $color = '#999999'; $text = 'Claude-status: onbekend'
-    switch ($ind) {
-        'none'        { $color = '#57C77A'; $text = 'Claude-status: operationeel' }
-        'minor'       { $color = '#F2A93B'; $text = 'Claude-status: kleine storing' }
-        'major'       { $color = '#F27B57'; $text = 'Claude-status: storing' }
-        'critical'    { $color = '#F25757'; $text = 'Claude-status: grote storing' }
-        'maintenance' { $color = '#6BA6F5'; $text = 'Claude-status: onderhoud' }
+    if ($ind -eq 'maintenance') {
+        $color = '#6BA6F5'; $text = 'Claude-status: onderhoud'
+    } elseif ($nMajor -gt 0 -or $nBad -ge 3) {
+        $color = '#F25757'; $text = ('Claude-status: grote storing ({0} diensten)' -f $nBad)
+    } elseif ($nBad -gt 0) {
+        $color = '#F27B57'; $text = ('Claude-status: storing ({0} diensten)' -f $nBad)
+    } elseif ($ind -eq 'critical') {
+        $color = '#F25757'; $text = 'Claude-status: grote storing'
+    } elseif ($ind -eq 'major') {
+        $color = '#F27B57'; $text = 'Claude-status: storing'
+    } elseif ($ind -eq 'minor') {
+        $color = '#F2A93B'; $text = 'Claude-status: kleine storing'
+    } elseif ($ind -eq 'none') {
+        $color = '#57C77A'; $text = 'Claude-status: operationeel'
     }
+
     $SvcDot.Fill = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString($color))
     $SvcText.Text = $text
     if ($tip) { $StatusRow.ToolTip = $tip } elseif ($desc) { $StatusRow.ToolTip = $desc } else { $StatusRow.ToolTip = $null }
@@ -868,6 +1035,21 @@ function Set-DefaultPosition {
     $window.Top  = $script:AnchorBottom - $window.ActualHeight
 }
 
+# Terug in beeld halen als het venster (bijv. na dock/monitorwissel) buiten het scherm valt
+function Ensure-OnScreen {
+    $vl = [Windows.SystemParameters]::VirtualScreenLeft
+    $vt = [Windows.SystemParameters]::VirtualScreenTop
+    $vw = [Windows.SystemParameters]::VirtualScreenWidth
+    $vh = [Windows.SystemParameters]::VirtualScreenHeight
+    $w = $window.Width; $h = $window.ActualHeight
+    if (($window.Left + 30) -gt ($vl + $vw) -or ($window.Left + $w - 30) -lt $vl -or
+        ($window.Top + 30) -gt ($vt + $vh) -or ($window.Top + $h - 30) -lt $vt) {
+        $script:UserMoved = $false
+        Set-DefaultPosition
+        Save-Settings
+    }
+}
+
 function Apply-CompactMode {
     if ($script:Compact) {
         Set-WindowWidth $CompactWidth
@@ -902,7 +1084,7 @@ $timer.Add_Tick({
         } elseif ($sync.Json) {
             try {
                 $script:LastJson = $sync.Json
-                Render-Usage $sync.Json
+                Render-Usage $sync.Json $true
                 $FooterText.Text = 'Bijgewerkt ' + $sync.Updated.ToString('HH:mm:ss') +
                     ' - elke ' + (Format-IntervalLabel ([int]$sync.IntervalSec))
             } catch {
@@ -915,6 +1097,7 @@ $timer.Add_Tick({
             if ($row.ResetsAt) { $row.ResetText.Text = Format-Countdown $row.ResetsAt }
         }
     }
+    Ensure-OnScreen
 })
 
 # --- Vensterinteractie -----------------------------------------------------
