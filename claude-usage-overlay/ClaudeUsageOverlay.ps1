@@ -172,6 +172,8 @@ $sync = [hashtable]::Synchronized(@{
     Json        = $null
     Error       = $null
     Updated     = $null
+    LastGood    = $null
+    Backoff     = 0
     Stop        = $false
 })
 
@@ -217,10 +219,17 @@ $workerScript = {
                 $sync.Json = $usage | ConvertTo-Json -Depth 15
                 $sync.Error = $null
             }
+            $sync.Backoff = 0
+            $sync.LastGood = Get-Date
         } catch {
             $msg = $_.Exception.Message
             if ($msg -eq 'NO_TOKEN') {
                 $sync.Error = 'NO_TOKEN'
+            } elseif ($msg -match '429|Too Many') {
+                # rate limit: rustig aan doen en vanzelf herstellen
+                $sync.Error = 'RATE_LIMIT'
+                if ($sync.Backoff -lt 120) { $sync.Backoff = 120 }
+                else { $sync.Backoff = [Math]::Min([int]$sync.Backoff * 2, 600) }
             } elseif ($msg -match '401|Unauthorized') {
                 $sync.Error = 'Token verlopen of ongeldig (401). Log opnieuw in.'
             } else {
@@ -240,8 +249,9 @@ $workerScript = {
         $sync.Updated = Get-Date
         $sync.Fresh = $true
 
-        # Wachten tot volgend interval, maar direct door bij Force/Stop
-        for ($i = 0; $i -lt $sync.IntervalSec; $i++) {
+        # Wachten tot volgend interval (of langer bij backoff), direct door bij Force/Stop
+        $waitSec = [Math]::Max([int]$sync.IntervalSec, [int]$sync.Backoff)
+        for ($i = 0; $i -lt $waitSec; $i++) {
             if ($sync.Force -or $sync.Stop) { break }
             Start-Sleep -Seconds 1
         }
@@ -1100,7 +1110,8 @@ function Set-DefaultPosition {
     $window.Top  = $script:AnchorBottom - $window.ActualHeight
 }
 
-# Terug in beeld halen als het venster (bijv. na dock/monitorwissel) buiten het scherm valt
+# Terug in beeld halen als het venster (bijv. na dock/monitorwissel) buiten het scherm valt,
+# en bij een niet-verplaatst venster de onderkant op de actuele werkbalk blijven ankeren
 function Ensure-OnScreen {
     $vl = [Windows.SystemParameters]::VirtualScreenLeft
     $vt = [Windows.SystemParameters]::VirtualScreenTop
@@ -1112,8 +1123,54 @@ function Ensure-OnScreen {
         $script:UserMoved = $false
         Set-DefaultPosition
         Save-Settings
+        return
+    }
+    if (-not $script:UserMoved) {
+        $wa = [Windows.SystemParameters]::WorkArea
+        if ([Math]::Abs($script:AnchorBottom - ($wa.Bottom - 16)) -gt 2 -or
+            [Math]::Abs(($window.Left + $w) - ($wa.Right - 16)) -gt 2) {
+            Set-DefaultPosition
+        }
     }
 }
+
+# Overlay meeverhuizen naar het actieve virtuele bureaublad (Win+Ctrl+pijl)
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace VDesk {
+    [ComImport, Guid("a5cd92ff-29be-454c-8d04-d82879fb3f1b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IVirtualDesktopManager {
+        [PreserveSig] int IsWindowOnCurrentVirtualDesktop(IntPtr topLevelWindow, out bool onCurrentDesktop);
+        [PreserveSig] int GetWindowDesktopId(IntPtr topLevelWindow, out Guid desktopId);
+        [PreserveSig] int MoveWindowToDesktop(IntPtr topLevelWindow, ref Guid desktopId);
+    }
+    public static class Helper {
+        static IVirtualDesktopManager _vdm;
+        static IVirtualDesktopManager Vdm {
+            get {
+                if (_vdm == null) {
+                    _vdm = (IVirtualDesktopManager)Activator.CreateInstance(
+                        Type.GetTypeFromCLSID(new Guid("aa509086-5ca9-4c25-8f95-589d3c07b48a")));
+                }
+                return _vdm;
+            }
+        }
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        public static void EnsureOnCurrent(IntPtr hwnd) {
+            try {
+                bool on;
+                if (Vdm.IsWindowOnCurrentVirtualDesktop(hwnd, out on) != 0 || on) return;
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero || fg == hwnd) return;
+                Guid gid;
+                if (Vdm.GetWindowDesktopId(fg, out gid) != 0 || gid == Guid.Empty) return;
+                Vdm.MoveWindowToDesktop(hwnd, ref gid);
+            } catch { }
+        }
+    }
+}
+'@
 
 function Apply-CompactMode {
     if ($script:Compact) {
@@ -1141,6 +1198,14 @@ $timer.Add_Tick({
             if ($sync.Error -eq 'NO_TOKEN') {
                 Show-LoginUI
                 $FooterText.Text = 'Wachten op login...'
+            } elseif ($sync.Error -eq 'RATE_LIMIT') {
+                # tijdelijke drukte: laatste data blijft staan, geel bolletje, rustig opnieuw proberen
+                $StatusDot.Fill = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#F2A93B'))
+                $wait = [Math]::Max([int]$sync.IntervalSec, [int]$sync.Backoff)
+                $txt = 'Usage-API even druk (429) - nieuwe poging over ~' + (Format-IntervalLabel $wait)
+                if ($sync.LastGood) { $txt = $txt + ' - laatste data ' + $sync.LastGood.ToString('HH:mm') }
+                $FooterText.Text = $txt
+                $FooterText.Visibility = 'Visible'
             } else {
                 $errText = [string]$sync.Error
                 if ($errText.Length -gt 160) { $errText = $errText.Substring(0, 160) + '...' }
@@ -1166,6 +1231,7 @@ $timer.Add_Tick({
         }
     }
     Ensure-OnScreen
+    if ($script:Hwnd) { [VDesk.Helper]::EnsureOnCurrent($script:Hwnd) }
 })
 
 # --- Vensterinteractie -----------------------------------------------------
@@ -1288,6 +1354,7 @@ $window.Add_ContentRendered({
 [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
 '@
         $hwnd = (New-Object Windows.Interop.WindowInteropHelper($window)).Handle
+        $script:Hwnd = $hwnd
         $exStyle = [Native.Win32]::GetWindowLong($hwnd, -20)
         [void][Native.Win32]::SetWindowLong($hwnd, -20, $exStyle -bor 0x80)
     } catch { }
