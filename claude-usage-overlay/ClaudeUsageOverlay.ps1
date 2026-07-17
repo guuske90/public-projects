@@ -44,6 +44,7 @@ function Get-ConfigJson {
         bgHoverAlpha = [int]$script:BgHoverAlpha
         showCredits  = [bool]$script:ShowCredits
         creditsInDot = [bool]$script:CreditsInDot
+        forecastEnabled = [bool]$script:ForecastEnabled
         left         = $window.Left
         bottom       = $script:AnchorBottom
         userMoved    = [bool]$script:UserMoved
@@ -101,13 +102,20 @@ function Format-Hours([double]$h) {
     return ('{0}d {1}u' -f [int][Math]::Floor($h / 24), [int][Math]::Round($h % 24))
 }
 
-# Schat op basis van het recente tempo of de limiet voor de reset vol raakt.
-# Geeft $null terug als er geen risico is of nog te weinig meetdata.
-function Get-Forecast([string]$key, [double]$pctNow, $resetsAt) {
-    if ($null -eq $resetsAt) { return $null }
-    if (-not $script:History.ContainsKey($key)) { return $null }
+# Forecast op basis van het recente verbruikstempo. States:
+#   none      - geen prognose mogelijk (geen reset-tijd of verlopen)
+#   measuring - nog te weinig meetdata
+#   ok        - prognose beschikbaar, reset wordt gehaald
+#   risk      - limiet raakt bij dit tempo vol voor de reset
+function Get-ForecastInfo([string]$key, [double]$pctNow, $resetsAt) {
+    $ret = @{ State = 'none'; SpanH = 0.0; RatePerHour = 0.0; ProjectedPct = -1.0; EtaH = 0.0; Slowdown = 0; ResetH = 0.0 }
+    if ($null -eq $resetsAt) { return $ret }
+    $ret.ResetH = ($resetsAt - [DateTimeOffset]::Now).TotalHours
+    if ($ret.ResetH -le 0.1) { return $ret }
+
+    if (-not $script:History.ContainsKey($key)) { $ret.State = 'measuring'; return $ret }
     $list = $script:History[$key]
-    if ($list.Count -lt 3) { return $null }
+    if ($list.Count -lt 3) { $ret.State = 'measuring'; return $ret }
 
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     if ($key -match 'session|five_hour') { $windowSec = 5400; $minSpanSec = 1200 }   # 1,5u venster, min 20 min data
@@ -123,22 +131,25 @@ function Get-Forecast([string]$key, [double]$pctNow, $resetsAt) {
         $old = $s
         $newerP = $s.P
     }
-    if ($null -eq $old) { return $null }
+    if ($null -eq $old) { $ret.State = 'measuring'; return $ret }
     $spanSec = $now - $old.T
-    if ($spanSec -lt $minSpanSec) { return $null }
+    $ret.SpanH = $spanSec / 3600.0
+    if ($spanSec -lt $minSpanSec) { $ret.State = 'measuring'; return $ret }
 
     $ratePerHour = ($pctNow - $old.P) / ($spanSec / 3600.0)
-    if ($ratePerHour -le 0.2) { return $null }
+    $ret.RatePerHour = $ratePerHour
+    $proj = $pctNow + ($ratePerHour * $ret.ResetH)
+    $ret.ProjectedPct = [Math]::Min(100.0, [Math]::Max(0.0, $proj))
 
-    $resetH = ($resetsAt - [DateTimeOffset]::Now).TotalHours
-    if ($resetH -le 0.1) { return $null }
+    if ($ratePerHour -le 0.2) { $ret.State = 'ok'; return $ret }
     $etaH = (100.0 - $pctNow) / $ratePerHour
-    if ($etaH -ge $resetH) { return $null }   # huidige tempo haalt de reset: geen melding
+    if ($etaH -ge $ret.ResetH) { $ret.State = 'ok'; return $ret }
 
-    $allowedRate = (100.0 - $pctNow) / $resetH
+    $allowedRate = (100.0 - $pctNow) / $ret.ResetH
     $slowdown = [int][Math]::Round((1.0 - ($allowedRate / $ratePerHour)) * 100)
-    if ($slowdown -lt 5) { return $null }
-    return @{ EtaH = $etaH; Slowdown = $slowdown }
+    if ($slowdown -lt 5) { $ret.State = 'ok'; return $ret }
+    $ret.State = 'risk'; $ret.EtaH = $etaH; $ret.Slowdown = $slowdown
+    return $ret
 }
 
 Load-History
@@ -298,11 +309,13 @@ $script:BgIdleAlpha  = 70    # dekking in rust (%)
 $script:BgHoverAlpha = 94    # dekking bij hover (%)
 $script:ShowCredits  = $true # extra usage (credits)-balk tonen
 $script:CreditsInDot = $true # credits meetellen in het statusbolletje
+$script:ForecastEnabled = $true  # forecast/tempo-waarschuwingen
 if ($Settings) {
     if ($Settings.PSObject.Properties['bgIdleAlpha'])  { $script:BgIdleAlpha  = [int]$Settings.bgIdleAlpha }
     if ($Settings.PSObject.Properties['bgHoverAlpha']) { $script:BgHoverAlpha = [int]$Settings.bgHoverAlpha }
     if ($Settings.PSObject.Properties['showCredits'])  { $script:ShowCredits  = [bool]$Settings.showCredits }
     if ($Settings.PSObject.Properties['creditsInDot']) { $script:CreditsInDot = [bool]$Settings.creditsInDot }
+    if ($Settings.PSObject.Properties['forecastEnabled']) { $script:ForecastEnabled = [bool]$Settings.forecastEnabled }
 }
 $script:BgIdleAlpha  = [Math]::Min(100, [Math]::Max(10, $script:BgIdleAlpha))
 $script:BgHoverAlpha = [Math]::Min(100, [Math]::Max(30, $script:BgHoverAlpha))
@@ -647,6 +660,7 @@ function Render-Usage([string]$json, [bool]$record = $false) {
     if ($record) {
         foreach ($b in $buckets) { Add-UsageHistory ([string]$b.Key) ([double]$b.Pct) }
     }
+    $script:LastBuckets = $buckets
 
     $RowsHost.Children.Clear()
     $script:Rows = @()
@@ -705,18 +719,20 @@ function Render-Usage([string]$json, [bool]$record = $false) {
             [void]$col.Children.Add($track)
 
             # forecast: waarschuwen als de limiet voor de reset vol dreigt te raken
-            $fc = $null
-            if ($key -ne 'extra_usage') { $fc = Get-Forecast $key $pct $resetsAt }
-            if ($fc) { $lbl.Text = $lbl.Text + ' ' + [char]0x26A0 }
+            $fi = $null
+            if ($key -ne 'extra_usage' -and $script:ForecastEnabled) { $fi = Get-ForecastInfo $key $pct $resetsAt }
+            if ($fi -and $fi.State -eq 'risk') { $lbl.Text = $lbl.Text + ' ' + [char]0x26A0 }
 
             # details in tooltip
             $tip = [string]$b.Label
             $cdText = Format-Countdown $resetsAt
             if ($cdText) { $tip = $tip + ' - ' + $cdText }
             if ($b.Extra) { $tip = $tip + ' - ' + $b.Extra }
-            if ($fc) {
+            if ($fi -and $fi.State -eq 'risk') {
                 $tip = $tip + [Environment]::NewLine +
-                    ('Bij dit tempo vol over ~{0} - doe ~{1}% rustiger om de reset te halen' -f (Format-Hours $fc.EtaH), $fc.Slowdown)
+                    ('Bij dit tempo vol over ~{0} - doe ~{1}% rustiger om de reset te halen' -f (Format-Hours $fi.EtaH), $fi.Slowdown)
+            } elseif ($fi -and $fi.State -eq 'ok' -and $fi.ProjectedPct -ge 0) {
+                $tip = $tip + [Environment]::NewLine + ('Prognose bij reset: ~{0:0}%' -f $fi.ProjectedPct)
             }
             $col.ToolTip = $tip
 
@@ -763,17 +779,21 @@ function Render-Usage([string]$json, [bool]$record = $false) {
             }
             $resetTb = New-TextBlock $lineText 10 '#77FFFFFF' ''
             [void]$rowPanel.Children.Add($resetTb)
-            $script:Rows += ,@{ ResetText = $resetTb; ResetsAt = $resetsAt }
+            $rowEntry = @{ ResetText = $resetTb; ResetsAt = $resetsAt; Suffix = '' }
 
-            # regel 4: forecast-waarschuwing als de limiet voor de reset vol dreigt te raken
-            if ($key -ne 'extra_usage') {
-                $fc = Get-Forecast $key $pct $resetsAt
-                if ($fc) {
-                    $warnTb = New-TextBlock (('{0} Bij dit tempo vol over ~{1} - doe ~{2}% rustiger' -f [char]0x26A0, (Format-Hours $fc.EtaH), $fc.Slowdown)) 10 '#F2A93B' ''
+            # regel 4: forecast (prognose op de resetregel; waarschuwing als aparte regel)
+            if ($key -ne 'extra_usage' -and $script:ForecastEnabled) {
+                $fi = Get-ForecastInfo $key $pct $resetsAt
+                if ($fi.State -eq 'risk') {
+                    $warnTb = New-TextBlock (('{0} Bij dit tempo vol over ~{1} - doe ~{2}% rustiger' -f [char]0x26A0, (Format-Hours $fi.EtaH), $fi.Slowdown)) 10 '#F2A93B' ''
                     $warnTb.TextWrapping = 'Wrap'
                     [void]$rowPanel.Children.Add($warnTb)
+                } elseif ($fi.State -eq 'ok' -and $fi.ProjectedPct -ge 0) {
+                    $rowEntry.Suffix = (' - prognose ~{0:0}%' -f $fi.ProjectedPct)
+                    $resetTb.Text = $resetTb.Text + $rowEntry.Suffix
                 }
             }
+            $script:Rows += ,$rowEntry
 
             [void]$RowsHost.Children.Add($rowPanel)
         }
@@ -857,6 +877,7 @@ function Import-ConfigJson([string]$text) {
     if ($cfg.PSObject.Properties['bgHoverAlpha']) { $script:BgHoverAlpha = [Math]::Min(100, [Math]::Max(30, [int]$cfg.bgHoverAlpha)) }
     if ($cfg.PSObject.Properties['showCredits'])  { $script:ShowCredits  = [bool]$cfg.showCredits }
     if ($cfg.PSObject.Properties['creditsInDot']) { $script:CreditsInDot = [bool]$cfg.creditsInDot }
+    if ($cfg.PSObject.Properties['forecastEnabled']) { $script:ForecastEnabled = [bool]$cfg.forecastEnabled }
     if ($cfg.PSObject.Properties['compact'])      { $script:Compact      = [bool]$cfg.compact }
     if ($cfg.PSObject.Properties['userMoved'])    { $script:UserMoved    = [bool]$cfg.userMoved }
     if ($cfg.PSObject.Properties['intervalSec']) {
@@ -875,6 +896,26 @@ function Import-ConfigJson([string]$text) {
     Save-Settings
 }
 
+function Get-ForecastStatusText {
+    if (-not $script:ForecastEnabled) { return 'Forecast staat uit.' }
+    if (-not $script:LastBuckets -or $script:LastBuckets.Count -eq 0) { return 'Nog geen usage-data ontvangen.' }
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($b in $script:LastBuckets) {
+        if ([string]$b.Key -eq 'extra_usage') { continue }
+        $fi = Get-ForecastInfo ([string]$b.Key) ([double]$b.Pct) $b.ResetsAt
+        if ($fi.State -eq 'risk') {
+            $out.Add(('{0}: {1} vol over ~{2} - doe ~{3}% rustiger' -f $b.Label, [char]0x26A0, (Format-Hours $fi.EtaH), $fi.Slowdown))
+        } elseif ($fi.State -eq 'ok') {
+            $out.Add(('{0}: prognose ~{1:0}% bij reset (tempo {2:0.0}%/u, {3:0.0}u meetdata)' -f $b.Label, $fi.ProjectedPct, $fi.RatePerHour, $fi.SpanH))
+        } elseif ($fi.State -eq 'measuring') {
+            $out.Add(('{0}: nog aan het meten...' -f $b.Label))
+        } else {
+            $out.Add(('{0}: geen prognose mogelijk' -f $b.Label))
+        }
+    }
+    return ($out -join [Environment]::NewLine)
+}
+
 function Sync-SettingsUI {
     if (-not $script:SettingsWin) { return }
     $script:SettingsLoading = $true
@@ -886,6 +927,8 @@ function Sync-SettingsUI {
         $script:Set_ChkCompact.IsChecked = [bool]$script:Compact
         $script:Set_ChkShowCredits.IsChecked = [bool]$script:ShowCredits
         $script:Set_ChkCreditsDot.IsChecked = [bool]$script:CreditsInDot
+        $script:Set_ChkForecast.IsChecked = [bool]$script:ForecastEnabled
+        $script:Set_TxtForecast.Text = Get-ForecastStatusText
         $cur = [int]$sync.IntervalSec
         $found = $false
         foreach ($item in $script:Set_CmbInterval.Items) {
@@ -923,7 +966,11 @@ function Show-SettingsWindow {
 
     <CheckBox x:Name="ChkCompact" Content="Compacte weergave" Foreground="#DDDDDD" Margin="0,0,0,8"/>
     <CheckBox x:Name="ChkShowCredits" Content="Extra usage (credits)-balk tonen" Foreground="#DDDDDD" Margin="0,0,0,8"/>
-    <CheckBox x:Name="ChkCreditsDot" Content="Credits meetellen in het statusbolletje" Foreground="#DDDDDD" Margin="0,0,0,14"/>
+    <CheckBox x:Name="ChkCreditsDot" Content="Credits meetellen in het statusbolletje" Foreground="#DDDDDD" Margin="0,0,0,8"/>
+    <CheckBox x:Name="ChkForecast" Content="Forecast-waarschuwingen (Tesla-modus)" Foreground="#DDDDDD" Margin="0,0,0,14"/>
+
+    <TextBlock Text="Forecast-status" Foreground="#DDDDDD" FontWeight="SemiBold"/>
+    <TextBlock x:Name="TxtForecast" Foreground="#AAAAAA" FontSize="11" TextWrapping="Wrap" Margin="0,4,0,14" Text=""/>
 
     <TextBlock Text="Config (JSON)" Foreground="#DDDDDD" FontWeight="SemiBold"/>
     <TextBlock Text="Kopieer de huidige config, of plak hier een (AI-gegenereerde) config en importeer."
@@ -950,6 +997,8 @@ function Show-SettingsWindow {
     $script:Set_ChkCompact     = $win.FindName('ChkCompact')
     $script:Set_ChkShowCredits = $win.FindName('ChkShowCredits')
     $script:Set_ChkCreditsDot  = $win.FindName('ChkCreditsDot')
+    $script:Set_ChkForecast    = $win.FindName('ChkForecast')
+    $script:Set_TxtForecast    = $win.FindName('TxtForecast')
     $script:Set_TxtConfig      = $win.FindName('TxtConfig')
     $script:Set_BtnCopy        = $win.FindName('BtnCopy')
     $script:Set_BtnImport      = $win.FindName('BtnImport')
@@ -997,6 +1046,13 @@ function Show-SettingsWindow {
         if ($script:SettingsLoading) { return }
         $script:CreditsInDot = [bool]$script:Set_ChkCreditsDot.IsChecked
         if ($script:LastJson -and -not $script:LoginUiShown) { try { Render-Usage $script:LastJson } catch { } }
+        Save-Settings
+    })
+    $script:Set_ChkForecast.Add_Click({
+        if ($script:SettingsLoading) { return }
+        $script:ForecastEnabled = [bool]$script:Set_ChkForecast.IsChecked
+        if ($script:LastJson -and -not $script:LoginUiShown) { try { Render-Usage $script:LastJson } catch { } }
+        $script:Set_TxtForecast.Text = Get-ForecastStatusText
         Save-Settings
     })
     $script:Set_BtnCopy.Add_Click({
@@ -1094,7 +1150,7 @@ $timer.Add_Tick({
         Update-ServiceStatus
     } else {
         foreach ($row in $script:Rows) {
-            if ($row.ResetsAt) { $row.ResetText.Text = Format-Countdown $row.ResetsAt }
+            if ($row.ResetsAt) { $row.ResetText.Text = (Format-Countdown $row.ResetsAt) + [string]$row.Suffix }
         }
     }
     Ensure-OnScreen
