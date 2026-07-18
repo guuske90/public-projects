@@ -354,7 +354,8 @@ $workerHandle = $worker.BeginInvoke()
                    Margin="7,0,0,0" VerticalAlignment="Center" Text="Status ophalen..."/>
       </DockPanel>
       <TextBlock x:Name="FooterText" FontSize="10" Foreground="#88FFFFFF"
-                 Margin="0,6,0,0" TextWrapping="Wrap" Text="Laden..."/>
+                 Margin="0,6,0,0" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                 Text="Laden..."/>
     </StackPanel>
   </Border>
 </Window>
@@ -504,6 +505,14 @@ function New-TextBlock([string]$text, [double]$size, [string]$color, [string]$we
     $tb.Foreground = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString($color))
     if ($weight -eq 'bold') { $tb.FontWeight = [Windows.FontWeights]::SemiBold }
     return $tb
+}
+
+# Footer blijft altijd één regel (afgekapt met ...); de volledige tekst staat in
+# de tooltip. In compacte weergave wordt de korte variant gebruikt.
+function Set-Footer([string]$full, [string]$compact = '') {
+    if ($script:Compact -and $compact) { $FooterText.Text = $compact }
+    else { $FooterText.Text = $full }
+    $FooterText.ToolTip = $full
 }
 
 function Show-Message([string]$text) {
@@ -1286,20 +1295,23 @@ $timer.Add_Tick({
             $StatusDot.Fill = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#F25757'))
             if ($sync.Error -eq 'NO_TOKEN') {
                 Show-LoginUI
-                $FooterText.Text = 'Wachten op login...'
+                Set-Footer 'Wachten op login...'
             } elseif ($sync.Error -eq 'RATE_LIMIT') {
                 # tijdelijke drukte: laatste data blijft staan, geel bolletje, rustig opnieuw proberen
                 $StatusDot.Fill = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#F2A93B'))
                 $wait = [Math]::Max([int]$sync.IntervalSec, [int]$sync.Backoff)
-                $txt = 'Usage-API even druk (429) - nieuwe poging over ~' + (Format-IntervalLabel $wait)
-                if ($sync.LastGood) { $txt = $txt + ' - laatste data ' + $sync.LastGood.ToString('HH:mm') }
-                elseif ($script:CacheTime) { $txt = $txt + ' - gegevens van ' + $script:CacheTime.ToString('HH:mm') }
-                $FooterText.Text = $txt
+                $stamp = $null
+                if ($sync.LastGood) { $stamp = $sync.LastGood.ToString('HH:mm') }
+                elseif ($script:CacheTime) { $stamp = $script:CacheTime.ToString('HH:mm') }
+                $full = 'Usage-API even druk (429) - nieuwe poging over ~' + (Format-IntervalLabel $wait)
+                if ($stamp) { $full = $full + ' - laatste data ' + $stamp }
+                $short = 'API druk' + $(if ($stamp) { " - data $stamp" } else { '' })
+                Set-Footer $full $short
                 $FooterText.Visibility = 'Visible'
             } else {
                 $errText = [string]$sync.Error
                 if ($errText.Length -gt 160) { $errText = $errText.Substring(0, 160) + '...' }
-                $FooterText.Text = 'Fout: ' + $errText
+                Set-Footer ('Fout: ' + $errText) 'Fout - zie tooltip'
                 $FooterText.Visibility = 'Visible'   # ook tonen in compacte weergave
                 Write-ErrorLog 'Worker' $errText
             }
@@ -1308,10 +1320,10 @@ $timer.Add_Tick({
                 $script:LastJson = $sync.Json
                 Render-Usage $sync.Json $true
                 Save-UsageCache $sync.Json
-                $FooterText.Text = 'Bijgewerkt ' + $sync.Updated.ToString('HH:mm:ss') +
-                    ' - elke ' + (Format-IntervalLabel ([int]$sync.IntervalSec))
+                Set-Footer ('Bijgewerkt ' + $sync.Updated.ToString('HH:mm:ss') +
+                    ' - elke ' + (Format-IntervalLabel ([int]$sync.IntervalSec)))
             } catch {
-                $FooterText.Text = 'Fout bij verwerken: ' + $_.Exception.Message
+                Set-Footer ('Fout bij verwerken: ' + $_.Exception.Message) 'Fout - zie tooltip'
                 Write-ErrorLog 'Render' ($_.Exception.Message + ' @ ' + $_.InvocationInfo.PositionMessage)
             }
         }
@@ -1348,7 +1360,7 @@ $CompactBtn.Add_Click({
 })
 
 $SyncBtn.Add_Click({
-    $FooterText.Text = 'Verversen...'
+    Set-Footer 'Verversen...'
     $sync.Force = $true
 })
 
@@ -1428,7 +1440,8 @@ $window.Add_ContentRendered({
             $script:LastJson = $cached.Json
             $script:CacheTime = $cached.SavedAt
             Render-Usage $cached.Json $false
-            $FooterText.Text = 'Laatste gegevens ' + $cached.SavedAt.ToString('HH:mm') + ' - vernieuwen...'
+            Set-Footer ('Laatste gegevens ' + $cached.SavedAt.ToString('HH:mm') + ' - vernieuwen...') `
+                       ('Data ' + $cached.SavedAt.ToString('HH:mm') + '...')
         } catch { }
     }
     if ($Settings -and $script:UserMoved -and
