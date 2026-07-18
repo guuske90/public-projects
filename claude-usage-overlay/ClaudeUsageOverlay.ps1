@@ -45,6 +45,7 @@ function Get-ConfigJson {
         showCredits  = [bool]$script:ShowCredits
         creditsInDot = [bool]$script:CreditsInDot
         forecastEnabled = [bool]$script:ForecastEnabled
+        forecastMode    = [string]$script:ForecastMode
         left         = $window.Left
         bottom       = $script:AnchorBottom
         userMoved    = [bool]$script:UserMoved
@@ -111,41 +112,65 @@ function Format-Hours([double]$h) {
     return ('{0}d {1}u' -f [int][Math]::Floor($h / 24), [int][Math]::Round($h % 24))
 }
 
-# Forecast op basis van het recente verbruikstempo. States:
+# Forecast op basis van het verbruikstempo. States:
 #   none      - geen prognose mogelijk (geen reset-tijd of verlopen)
 #   measuring - nog te weinig meetdata
 #   ok        - prognose beschikbaar, reset wordt gehaald
 #   risk      - limiet raakt bij dit tempo vol voor de reset
+#
+# Weeklimieten rekenen standaard met het gemiddelde SINDS DE RESET (dus inclusief
+# nachten en pauzes). Een recent burst-venster doortrekken over dagen geeft anders
+# vals alarm: vier uur intensief werken zou dan gelden als 24/7-tempo.
+# De 5-uurs sessielimiet gebruikt wel het recente tempo; daar is een burst
+# juist representatief voor de rest van het korte venster.
 function Get-ForecastInfo([string]$key, [double]$pctNow, $resetsAt) {
-    $ret = @{ State = 'none'; SpanH = 0.0; RatePerHour = 0.0; ProjectedPct = -1.0; EtaH = 0.0; Slowdown = 0; ResetH = 0.0 }
+    $ret = @{ State = 'none'; Basis = ''; SpanH = 0.0; RatePerHour = 0.0; ProjectedPct = -1.0
+              EtaH = 0.0; Slowdown = 0; ResetH = 0.0; NeedH = 0.0 }
     if ($null -eq $resetsAt) { return $ret }
     $ret.ResetH = ($resetsAt - [DateTimeOffset]::Now).TotalHours
     if ($ret.ResetH -le 0.1) { return $ret }
 
-    if (-not $script:History.ContainsKey($key)) { $ret.State = 'measuring'; return $ret }
-    $list = $script:History[$key]
-    if ($list.Count -lt 3) { $ret.State = 'measuring'; return $ret }
+    $isSession = ($key -match 'session|five_hour')
+    $periodH = if ($isSession) { 5.0 } else { 168.0 }
+    if ($ret.ResetH -gt $periodH) { $ret.ResetH = $periodH }
+    $elapsedH = $periodH - $ret.ResetH
+    $useSinceReset = (-not $isSession) -and ($script:ForecastMode -ne 'recent')
 
-    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    if ($key -match 'session|five_hour') { $windowSec = 5400; $minSpanSec = 1200 }   # 1,5u venster, min 20 min data
-    else { $windowSec = 129600; $minSpanSec = 7200 }                                 # 36u venster, min 2u data
+    if ($useSinceReset) {
+        # Gemiddeld tempo over de hele verstreken periode; geen meetgeschiedenis nodig.
+        $ret.Basis = 'gemiddelde sinds reset'
+        $ret.SpanH = $elapsedH
+        $ret.NeedH = $periodH * 0.1        # minstens 10% van de periode verstreken
+        if ($elapsedH -lt $ret.NeedH) { $ret.State = 'measuring'; return $ret }
+        $ratePerHour = $pctNow / $elapsedH
+    } else {
+        $ret.Basis = 'recent tempo'
+        if (-not $script:History.ContainsKey($key)) { $ret.State = 'measuring'; return $ret }
+        $list = $script:History[$key]
+        if ($list.Count -lt 3) { $ret.State = 'measuring'; return $ret }
 
-    # zoek het oudste bruikbare meetpunt: binnen het venster en na de laatste reset-dip
-    $old = $null
-    $newerP = $pctNow
-    for ($i = $list.Count - 1; $i -ge 0; $i--) {
-        $s = $list[$i]
-        if (($now - $s.T) -gt $windowSec) { break }
-        if ($s.P -gt ($newerP + 5)) { break }   # ouder punt ligt hoger: er zat een reset tussen
-        $old = $s
-        $newerP = $s.P
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        if ($isSession) { $windowSec = 5400; $minSpanSec = 1200 }      # 1,5u venster, min 20 min
+        else { $windowSec = 129600; $minSpanSec = 21600 }              # 36u venster, min 6u
+        $ret.NeedH = $minSpanSec / 3600.0
+
+        # oudste bruikbare meetpunt: binnen het venster en na de laatste reset-dip
+        $old = $null
+        $newerP = $pctNow
+        for ($i = $list.Count - 1; $i -ge 0; $i--) {
+            $s = $list[$i]
+            if (($now - $s.T) -gt $windowSec) { break }
+            if ($s.P -gt ($newerP + 5)) { break }   # ouder punt hoger: er zat een reset tussen
+            $old = $s
+            $newerP = $s.P
+        }
+        if ($null -eq $old) { $ret.State = 'measuring'; return $ret }
+        $spanSec = $now - $old.T
+        $ret.SpanH = $spanSec / 3600.0
+        if ($spanSec -lt $minSpanSec) { $ret.State = 'measuring'; return $ret }
+        $ratePerHour = ($pctNow - $old.P) / ($spanSec / 3600.0)
     }
-    if ($null -eq $old) { $ret.State = 'measuring'; return $ret }
-    $spanSec = $now - $old.T
-    $ret.SpanH = $spanSec / 3600.0
-    if ($spanSec -lt $minSpanSec) { $ret.State = 'measuring'; return $ret }
 
-    $ratePerHour = ($pctNow - $old.P) / ($spanSec / 3600.0)
     $ret.RatePerHour = $ratePerHour
     $proj = $pctNow + ($ratePerHour * $ret.ResetH)
     $ret.ProjectedPct = [Math]::Min(100.0, [Math]::Max(0.0, $proj))
@@ -328,13 +353,15 @@ $script:BgIdleAlpha  = 70    # dekking in rust (%)
 $script:BgHoverAlpha = 94    # dekking bij hover (%)
 $script:ShowCredits  = $true # extra usage (credits)-balk tonen
 $script:CreditsInDot = $true # credits meetellen in het statusbolletje
-$script:ForecastEnabled = $true  # forecast/tempo-waarschuwingen
+$script:ForecastEnabled = $true          # forecast/tempo-waarschuwingen
+$script:ForecastMode = 'sinceReset'      # 'sinceReset' (rustig) of 'recent' (gevoelig)
 if ($Settings) {
     if ($Settings.PSObject.Properties['bgIdleAlpha'])  { $script:BgIdleAlpha  = [int]$Settings.bgIdleAlpha }
     if ($Settings.PSObject.Properties['bgHoverAlpha']) { $script:BgHoverAlpha = [int]$Settings.bgHoverAlpha }
     if ($Settings.PSObject.Properties['showCredits'])  { $script:ShowCredits  = [bool]$Settings.showCredits }
     if ($Settings.PSObject.Properties['creditsInDot']) { $script:CreditsInDot = [bool]$Settings.creditsInDot }
     if ($Settings.PSObject.Properties['forecastEnabled']) { $script:ForecastEnabled = [bool]$Settings.forecastEnabled }
+    if ($Settings.PSObject.Properties['forecastMode'] -and $Settings.forecastMode -eq 'recent') { $script:ForecastMode = 'recent' }
 }
 $script:BgIdleAlpha  = [Math]::Min(100, [Math]::Max(10, $script:BgIdleAlpha))
 $script:BgHoverAlpha = [Math]::Min(100, [Math]::Max(30, $script:BgHoverAlpha))
@@ -897,6 +924,9 @@ function Import-ConfigJson([string]$text) {
     if ($cfg.PSObject.Properties['showCredits'])  { $script:ShowCredits  = [bool]$cfg.showCredits }
     if ($cfg.PSObject.Properties['creditsInDot']) { $script:CreditsInDot = [bool]$cfg.creditsInDot }
     if ($cfg.PSObject.Properties['forecastEnabled']) { $script:ForecastEnabled = [bool]$cfg.forecastEnabled }
+    if ($cfg.PSObject.Properties['forecastMode']) {
+        $script:ForecastMode = if ([string]$cfg.forecastMode -eq 'recent') { 'recent' } else { 'sinceReset' }
+    }
     if ($cfg.PSObject.Properties['compact'])      { $script:Compact      = [bool]$cfg.compact }
     if ($cfg.PSObject.Properties['userMoved'])    { $script:UserMoved    = [bool]$cfg.userMoved }
     if ($cfg.PSObject.Properties['intervalSec']) {
@@ -923,11 +953,14 @@ function Get-ForecastStatusText {
         if ([string]$b.Key -eq 'extra_usage') { continue }
         $fi = Get-ForecastInfo ([string]$b.Key) ([double]$b.Pct) $b.ResetsAt
         if ($fi.State -eq 'risk') {
-            $out.Add(('{0}: {1} vol over ~{2} - doe ~{3}% rustiger' -f $b.Label, [char]0x26A0, (Format-Hours $fi.EtaH), $fi.Slowdown))
+            $out.Add(('{0}: {1} vol over ~{2} - doe ~{3}% rustiger (tempo {4:0.0}%/u, {5})' -f `
+                $b.Label, [char]0x26A0, (Format-Hours $fi.EtaH), $fi.Slowdown, $fi.RatePerHour, $fi.Basis))
         } elseif ($fi.State -eq 'ok') {
-            $out.Add(('{0}: prognose ~{1:0}% bij reset (tempo {2:0.0}%/u, {3:0.0}u meetdata)' -f $b.Label, $fi.ProjectedPct, $fi.RatePerHour, $fi.SpanH))
+            $out.Add(('{0}: prognose ~{1:0}% bij reset (tempo {2:0.0}%/u, {3})' -f `
+                $b.Label, $fi.ProjectedPct, $fi.RatePerHour, $fi.Basis))
         } elseif ($fi.State -eq 'measuring') {
-            $out.Add(('{0}: nog aan het meten...' -f $b.Label))
+            $out.Add(('{0}: meten... ({1:0.0}u van {2:0.0}u nodig, {3})' -f `
+                $b.Label, $fi.SpanH, $fi.NeedH, $fi.Basis))
         } else {
             $out.Add(('{0}: geen prognose mogelijk' -f $b.Label))
         }
@@ -948,6 +981,14 @@ function Sync-SettingsUI {
         $script:Set_ChkCreditsDot.IsChecked = [bool]$script:CreditsInDot
         $script:Set_ChkForecast.IsChecked = [bool]$script:ForecastEnabled
         $script:Set_TxtForecast.Text = Get-ForecastStatusText
+        foreach ($item in $script:Set_CmbForecastMode.Items) {
+            if ([string]$item.Tag -eq $script:ForecastMode) { $script:Set_CmbForecastMode.SelectedItem = $item; break }
+        }
+        if ($script:ForecastMode -eq 'recent') {
+            $script:Set_LblForecastHint.Text = 'Rekent met het tempo van de afgelopen uren. Reageert sneller, maar kan vals alarm geven als je even intensief doorwerkt.'
+        } else {
+            $script:Set_LblForecastHint.Text = 'Rekent met je gemiddelde sinds de reset, inclusief nachten en pauzes. Voorkomt vals alarm na een paar drukke uren.'
+        }
         $cur = [int]$sync.IntervalSec
         $found = $false
         foreach ($item in $script:Set_CmbInterval.Items) {
@@ -986,7 +1027,11 @@ function Show-SettingsWindow {
     <CheckBox x:Name="ChkCompact" Content="Compacte weergave" Foreground="#DDDDDD" Margin="0,0,0,8"/>
     <CheckBox x:Name="ChkShowCredits" Content="Extra usage (credits)-balk tonen" Foreground="#DDDDDD" Margin="0,0,0,8"/>
     <CheckBox x:Name="ChkCreditsDot" Content="Credits meetellen in het statusbolletje" Foreground="#DDDDDD" Margin="0,0,0,8"/>
-    <CheckBox x:Name="ChkForecast" Content="Forecast-waarschuwingen (Tesla-modus)" Foreground="#DDDDDD" Margin="0,0,0,14"/>
+    <CheckBox x:Name="ChkForecast" Content="Forecast-waarschuwingen (Tesla-modus)" Foreground="#DDDDDD" Margin="0,0,0,8"/>
+
+    <TextBlock Text="Forecast-basis (weeklimieten)" Foreground="#DDDDDD" FontWeight="SemiBold"/>
+    <ComboBox x:Name="CmbForecastMode" Margin="0,6,0,4" Width="260" HorizontalAlignment="Left"/>
+    <TextBlock x:Name="LblForecastHint" Foreground="#88FFFFFF" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,14" Text=""/>
 
     <TextBlock Text="Forecast-status" Foreground="#DDDDDD" FontWeight="SemiBold"/>
     <TextBlock x:Name="TxtForecast" Foreground="#AAAAAA" FontSize="11" TextWrapping="Wrap" Margin="0,4,0,14" Text=""/>
@@ -1018,6 +1063,24 @@ function Show-SettingsWindow {
     $script:Set_ChkCreditsDot  = $win.FindName('ChkCreditsDot')
     $script:Set_ChkForecast    = $win.FindName('ChkForecast')
     $script:Set_TxtForecast    = $win.FindName('TxtForecast')
+    $script:Set_CmbForecastMode = $win.FindName('CmbForecastMode')
+    $script:Set_LblForecastHint = $win.FindName('LblForecastHint')
+
+    foreach ($m in @(@('sinceReset', 'Gemiddelde sinds reset (aanbevolen)'), @('recent', 'Recent tempo (gevoeliger)'))) {
+        $item = New-Object Windows.Controls.ComboBoxItem
+        $item.Content = $m[1]
+        $item.Tag = $m[0]
+        [void]$script:Set_CmbForecastMode.Items.Add($item)
+    }
+    $script:Set_CmbForecastMode.Add_SelectionChanged({
+        if ($script:SettingsLoading) { return }
+        $sel = $script:Set_CmbForecastMode.SelectedItem
+        if (-not $sel) { return }
+        $script:ForecastMode = [string]$sel.Tag
+        if ($script:LastJson -and -not $script:LoginUiShown) { try { Render-Usage $script:LastJson } catch { } }
+        Sync-SettingsUI
+        Save-Settings
+    })
     $script:Set_TxtConfig      = $win.FindName('TxtConfig')
     $script:Set_BtnCopy        = $win.FindName('BtnCopy')
     $script:Set_BtnImport      = $win.FindName('BtnImport')

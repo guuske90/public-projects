@@ -64,10 +64,16 @@ raken vóór de reset, dan verschijnt een waarschuwing met advies, bijvoorbeeld:
 
 > ⚠ Bij dit tempo vol over ~3u - doe ~40% rustiger
 
-- Sessielimiet: forecast na ±20 minuten meetdata (venster 1,5 uur)
-- Weeklimieten: forecast na ±2 uur meetdata (venster 36 uur)
+- **Sessielimiet (5 uur)**: recent tempo, venster 1,5 uur, forecast na ±20 minuten.
+  Bij zo'n kort venster is een burst representatief.
+- **Weeklimieten**: standaard het **gemiddelde sinds de reset**, inclusief nachten
+  en pauzes, vanaf ±17 uur na de reset. Een burst van een paar uur lineair
+  doortrekken over dagen gaf anders vals alarm ("vol over 2 dagen" bij 11% verbruik).
 - In compacte weergave zie je een ⚠ bij het label; de details staan in de tooltip
 - Geen waarschuwing = je haalt de reset met het huidige tempo
+
+Via het instellingenvenster kun je de **forecast-basis** voor weeklimieten omzetten
+naar *Recent tempo* als je liever eerder gewaarschuwd wordt (gevoeliger, meer ruis).
 
 ## Kleuren
 
