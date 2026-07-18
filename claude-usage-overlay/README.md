@@ -81,6 +81,18 @@ naar *Recent tempo* als je liever eerder gewaarschuwd wordt (gevoeliger, meer ru
 - Oranje: 70-90%
 - Rood: 90% of meer (het bolletje in de titel volgt de hoogste balk)
 
+## Over het ververs-interval en 429-fouten
+
+Het usage-endpoint is bedoeld voor incidenteel gebruik (de `/usage`-opdracht, de
+Usage-pagina in de app), niet voor continu pollen. De limiet geldt **per account**,
+dus je desktop-app, browser-tabs en Claude Code-sessies tellen mee. Vraag je te
+vaak, dan krijg je `429 Too Many Requests` — onschuldig, maar dan staan de cijfers stil.
+
+Daarom: standaard **elke 5 minuten** (usage verandert toch langzaam), automatische
+backoff tot 10 minuten na een 429, en de laatst opgehaalde cijfers worden gecachet
+zodat de overlay na een herstart meteen data toont in plaats van een leeg paneel.
+Loop je toch tegen 429's aan, zet het interval dan hoger via het instellingenvenster.
+
 ## Problemen oplossen
 
 - **"Nog niet ingelogd"** — doorloop de eenmalige setup hierboven.

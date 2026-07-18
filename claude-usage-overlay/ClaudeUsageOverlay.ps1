@@ -7,7 +7,10 @@
 # Start zonder console-venster via "Start Claude Usage Overlay.vbs".
 
 param(
-    [int]$IntervalSec = 60,
+    # 5 minuten: het usage-endpoint is bedoeld voor incidenteel gebruik, niet voor
+    # continu pollen. Vaker vragen levert vooral 429's op (ook je desktop-app,
+    # browser en Claude Code-sessies tellen mee in dezelfde limiet).
+    [int]$IntervalSec = 300,
     [string]$MockFile = "",  # pad naar JSON-bestand met test-data (alleen voor testen)
     [string]$DumpPng = ""    # schrijft na 8s een self-render van de UI naar dit pad (debug)
 )
@@ -34,7 +37,7 @@ if (Test-Path $SettingsFile) {
 if (-not $PSBoundParameters.ContainsKey('IntervalSec') -and $Settings -and $Settings.PSObject.Properties['intervalSec']) {
     $IntervalSec = [int]$Settings.intervalSec
 }
-if ($IntervalSec -lt 15) { $IntervalSec = 15 }
+if ($IntervalSec -lt 60) { $IntervalSec = 60 }
 
 function Get-ConfigJson {
     return (@{
@@ -57,6 +60,29 @@ function Save-Settings {
         if (-not (Test-Path $SettingsDir)) { New-Item -ItemType Directory -Path $SettingsDir | Out-Null }
         Get-ConfigJson | Set-Content $SettingsFile -Encoding utf8
     } catch { }
+}
+
+# --- Cache van de laatst opgehaalde usage ------------------------------------
+# Zo toont de overlay direct na een herstart cijfers, ook als de API dan
+# tijdelijk weigert (429). Beter een waarde van 10 minuten oud dan een leeg paneel.
+$UsageCacheFile = Join-Path $SettingsDir 'usage-cache.json'
+
+function Save-UsageCache([string]$json) {
+    try {
+        if (-not (Test-Path $SettingsDir)) { New-Item -ItemType Directory -Path $SettingsDir | Out-Null }
+        @{ savedAt = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); usage = $json } |
+            ConvertTo-Json -Depth 5 | Set-Content $UsageCacheFile -Encoding utf8
+    } catch { }
+}
+
+function Load-UsageCache {
+    try {
+        if (-not (Test-Path $UsageCacheFile)) { return $null }
+        $c = Get-Content $UsageCacheFile -Raw | ConvertFrom-Json
+        if (-not $c.usage) { return $null }
+        return @{ Json = [string]$c.usage
+                  SavedAt = [DateTimeOffset]::FromUnixTimeSeconds([long]$c.savedAt).LocalDateTime }
+    } catch { return $null }
 }
 
 # --- Verbruiksgeschiedenis + forecast ("Tesla-modus") ------------------------
@@ -1086,7 +1112,7 @@ function Show-SettingsWindow {
     $script:Set_BtnImport      = $win.FindName('BtnImport')
     $script:Set_LblStatus      = $win.FindName('LblStatus')
 
-    foreach ($opt in @(30, 60, 120, 300)) {
+    foreach ($opt in @(60, 300, 600, 1800)) {
         $item = New-Object Windows.Controls.ComboBoxItem
         $item.Content = Format-IntervalLabel $opt
         $item.Tag = $opt
@@ -1267,6 +1293,7 @@ $timer.Add_Tick({
                 $wait = [Math]::Max([int]$sync.IntervalSec, [int]$sync.Backoff)
                 $txt = 'Usage-API even druk (429) - nieuwe poging over ~' + (Format-IntervalLabel $wait)
                 if ($sync.LastGood) { $txt = $txt + ' - laatste data ' + $sync.LastGood.ToString('HH:mm') }
+                elseif ($script:CacheTime) { $txt = $txt + ' - gegevens van ' + $script:CacheTime.ToString('HH:mm') }
                 $FooterText.Text = $txt
                 $FooterText.Visibility = 'Visible'
             } else {
@@ -1280,6 +1307,7 @@ $timer.Add_Tick({
             try {
                 $script:LastJson = $sync.Json
                 Render-Usage $sync.Json $true
+                Save-UsageCache $sync.Json
                 $FooterText.Text = 'Bijgewerkt ' + $sync.Updated.ToString('HH:mm:ss') +
                     ' - elke ' + (Format-IntervalLabel ([int]$sync.IntervalSec))
             } catch {
@@ -1354,7 +1382,7 @@ $miRefresh.Add_Click({ $sync.Force = $true })
 
 $miInterval = New-Object Windows.Controls.MenuItem; $miInterval.Header = 'Ververs-interval'
 $script:IntervalItems = @{}
-foreach ($opt in @(30, 60, 120, 300)) {
+foreach ($opt in @(60, 300, 600, 1800)) {
     $mi = New-Object Windows.Controls.MenuItem
     $mi.Header = Format-IntervalLabel $opt
     $mi.IsCheckable = $true
@@ -1392,6 +1420,17 @@ $window.Add_SizeChanged({
 
 $window.Add_ContentRendered({
     Apply-CompactMode
+
+    # Meteen de laatst bekende cijfers tonen; live data overschrijft dit zodra die binnen is
+    $cached = Load-UsageCache
+    if ($cached) {
+        try {
+            $script:LastJson = $cached.Json
+            $script:CacheTime = $cached.SavedAt
+            Render-Usage $cached.Json $false
+            $FooterText.Text = 'Laatste gegevens ' + $cached.SavedAt.ToString('HH:mm') + ' - vernieuwen...'
+        } catch { }
+    }
     if ($Settings -and $script:UserMoved -and
         $Settings.PSObject.Properties['left'] -and $Settings.PSObject.Properties['bottom']) {
         $vl = [Windows.SystemParameters]::VirtualScreenLeft
