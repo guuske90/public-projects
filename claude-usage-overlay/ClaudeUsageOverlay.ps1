@@ -16,7 +16,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms, System.Drawing
 
 # --- Slechts 1 instantie tegelijk ---------------------------------------
 $mutex = New-Object System.Threading.Mutex($false, 'ClaudeUsageOverlayMutex')
@@ -47,6 +47,8 @@ function Get-ConfigJson {
         bgHoverAlpha = [int]$script:BgHoverAlpha
         showCredits  = [bool]$script:ShowCredits
         creditsInDot = [bool]$script:CreditsInDot
+        overlayVisible = [bool]$script:OverlayVisible
+        posResetMin = [int]$script:PosResetMin
         forecastEnabled = [bool]$script:ForecastEnabled
         forecastMode    = [string]$script:ForecastMode
         left         = $window.Left
@@ -382,6 +384,10 @@ $script:ShowCredits  = $true # extra usage (credits)-balk tonen
 $script:CreditsInDot = $true # credits meetellen in het statusbolletje
 $script:ForecastEnabled = $true          # forecast/tempo-waarschuwingen
 $script:ForecastMode = 'sinceReset'      # 'sinceReset' (rustig) of 'recent' (gevoelig)
+$script:OverlayVisible = $true           # paneel zichtbaar of alleen tray-icoon
+$script:MaxPct = 0.0                      # hoogste limiet, voor tray-kleur
+$script:PosResetMin = 0                   # positie automatisch resetten elke N min (0 = uit)
+$script:NextPosReset = $null              # tijdstip van de volgende auto-reset
 if ($Settings) {
     if ($Settings.PSObject.Properties['bgIdleAlpha'])  { $script:BgIdleAlpha  = [int]$Settings.bgIdleAlpha }
     if ($Settings.PSObject.Properties['bgHoverAlpha']) { $script:BgHoverAlpha = [int]$Settings.bgHoverAlpha }
@@ -389,6 +395,8 @@ if ($Settings) {
     if ($Settings.PSObject.Properties['creditsInDot']) { $script:CreditsInDot = [bool]$Settings.creditsInDot }
     if ($Settings.PSObject.Properties['forecastEnabled']) { $script:ForecastEnabled = [bool]$Settings.forecastEnabled }
     if ($Settings.PSObject.Properties['forecastMode'] -and $Settings.forecastMode -eq 'recent') { $script:ForecastMode = 'recent' }
+    if ($Settings.PSObject.Properties['overlayVisible']) { $script:OverlayVisible = [bool]$Settings.overlayVisible }
+    if ($Settings.PSObject.Properties['posResetMin']) { $script:PosResetMin = [int]$Settings.posResetMin }
 }
 $script:BgIdleAlpha  = [Math]::Min(100, [Math]::Max(10, $script:BgIdleAlpha))
 $script:BgHoverAlpha = [Math]::Min(100, [Math]::Max(30, $script:BgHoverAlpha))
@@ -883,6 +891,9 @@ function Render-Usage([string]$json, [bool]$record = $false) {
     if ($maxPct -ge 90)     { $StatusDot.Fill = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#F25757')) }
     elseif ($maxPct -ge 70) { $StatusDot.Fill = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#F2A93B')) }
     else                    { $StatusDot.Fill = New-Object Windows.Media.SolidColorBrush ([Windows.Media.ColorConverter]::ConvertFromString('#57C77A')) }
+
+    $script:MaxPct = $maxPct
+    Update-TrayIcon
 }
 
 function Get-ComponentStatusLabel([string]$s) {
@@ -959,6 +970,8 @@ function Import-ConfigJson([string]$text) {
     if ($cfg.PSObject.Properties['showCredits'])  { $script:ShowCredits  = [bool]$cfg.showCredits }
     if ($cfg.PSObject.Properties['creditsInDot']) { $script:CreditsInDot = [bool]$cfg.creditsInDot }
     if ($cfg.PSObject.Properties['forecastEnabled']) { $script:ForecastEnabled = [bool]$cfg.forecastEnabled }
+    if ($cfg.PSObject.Properties['overlayVisible']) { $script:OverlayVisible = [bool]$cfg.overlayVisible }
+    if ($cfg.PSObject.Properties['posResetMin']) { Set-PosResetInterval ([int]$cfg.posResetMin) }
     if ($cfg.PSObject.Properties['forecastMode']) {
         $script:ForecastMode = if ([string]$cfg.forecastMode -eq 'recent') { 'recent' } else { 'sinceReset' }
     }
@@ -1030,6 +1043,9 @@ function Sync-SettingsUI {
             if ([int]$item.Tag -eq $cur) { $script:Set_CmbInterval.SelectedItem = $item; $found = $true; break }
         }
         if (-not $found) { $script:Set_CmbInterval.SelectedIndex = -1 }
+        foreach ($item in $script:Set_CmbPosReset.Items) {
+            if ([int]$item.Tag -eq [int]$script:PosResetMin) { $script:Set_CmbPosReset.SelectedItem = $item; break }
+        }
     } finally {
         $script:SettingsLoading = $false
     }
@@ -1046,6 +1062,11 @@ function Show-SettingsWindow {
   <StackPanel Margin="16,14,16,14">
     <TextBlock Text="Ververs-interval" Foreground="#DDDDDD" FontWeight="SemiBold"/>
     <ComboBox x:Name="CmbInterval" Margin="0,6,0,14" Width="200" HorizontalAlignment="Left"/>
+
+    <TextBlock Text="Positie automatisch resetten" Foreground="#DDDDDD" FontWeight="SemiBold"/>
+    <ComboBox x:Name="CmbPosReset" Margin="0,6,0,4" Width="200" HorizontalAlignment="Left"/>
+    <TextBlock Foreground="#88FFFFFF" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,14"
+               Text="Zet het paneel periodiek terug naar rechtsonder, voor als het toch wegraakt."/>
 
     <TextBlock Text="Dekking in rust" Foreground="#DDDDDD" FontWeight="SemiBold"/>
     <DockPanel Margin="0,6,0,10">
@@ -1100,6 +1121,22 @@ function Show-SettingsWindow {
     $script:Set_TxtForecast    = $win.FindName('TxtForecast')
     $script:Set_CmbForecastMode = $win.FindName('CmbForecastMode')
     $script:Set_LblForecastHint = $win.FindName('LblForecastHint')
+    $script:Set_CmbPosReset    = $win.FindName('CmbPosReset')
+
+    foreach ($m in @(@(0, 'Uit'), @(15, 'Elke 15 minuten'), @(30, 'Elke 30 minuten'),
+                     @(60, 'Elk uur'), @(120, 'Elke 2 uur'), @(240, 'Elke 4 uur'))) {
+        $item = New-Object Windows.Controls.ComboBoxItem
+        $item.Content = $m[1]
+        $item.Tag = $m[0]
+        [void]$script:Set_CmbPosReset.Items.Add($item)
+    }
+    $script:Set_CmbPosReset.Add_SelectionChanged({
+        if ($script:SettingsLoading) { return }
+        $sel = $script:Set_CmbPosReset.SelectedItem
+        if ($null -eq $sel) { return }
+        Set-PosResetInterval ([int]$sel.Tag)
+        Save-Settings
+    })
 
     foreach ($m in @(@('sinceReset', 'Gemiddelde sinds reset (aanbevolen)'), @('recent', 'Recent tempo (gevoeliger)'))) {
         $item = New-Object Windows.Controls.ComboBoxItem
@@ -1206,6 +1243,26 @@ function Set-DefaultPosition {
     $script:AnchorBottom = $wa.Bottom - 16
     $window.Left = $wa.Right - $window.Width - 16
     $window.Top  = $script:AnchorBottom - $window.ActualHeight
+}
+
+# Periodieke positie-reset (het venster raakt op sommige systemen structureel zoek)
+function Set-PosResetInterval([int]$min) {
+    $script:PosResetMin = $min
+    if ($min -gt 0) { $script:NextPosReset = (Get-Date).AddMinutes($min) }
+    else { $script:NextPosReset = $null }
+}
+
+function Check-PosReset {
+    if ($script:PosResetMin -le 0 -or $null -eq $script:NextPosReset) { return }
+    if ((Get-Date) -lt $script:NextPosReset) { return }
+    $script:NextPosReset = (Get-Date).AddMinutes($script:PosResetMin)
+    $script:UserMoved = $false
+    if ($window.IsVisible) {
+        Set-DefaultPosition
+        if ($script:Hwnd) { [VDesk.Helper]::EnsureOnCurrent($script:Hwnd) }
+        $window.Topmost = $false; $window.Topmost = $true
+    }
+    Save-Settings
 }
 
 # Terug in beeld halen als het venster (bijv. na dock/monitorwissel) buiten het scherm valt,
@@ -1335,6 +1392,7 @@ $timer.Add_Tick({
     }
     Ensure-OnScreen
     if ($script:Hwnd) { [VDesk.Helper]::EnsureOnCurrent($script:Hwnd) }
+    Check-PosReset
 })
 
 # --- Vensterinteractie -----------------------------------------------------
@@ -1351,7 +1409,7 @@ $RootBorder.Add_MouseLeftButtonDown({
     } catch { }
 })
 
-$CloseBtn.Add_Click({ $window.Close() })
+$CloseBtn.Add_Click({ Hide-Overlay })
 
 $CompactBtn.Add_Click({
     $script:Compact = -not $script:Compact
@@ -1411,16 +1469,132 @@ $miReset = New-Object Windows.Controls.MenuItem; $miReset.Header = 'Terug naar r
 $miReset.Add_Click({ $script:UserMoved = $false; Set-DefaultPosition; Save-Settings })
 $miStatus = New-Object Windows.Controls.MenuItem; $miStatus.Header = 'Statuspagina openen'
 $miStatus.Add_Click({ try { Start-Process 'https://status.claude.com' } catch { } })
+$miHide = New-Object Windows.Controls.MenuItem; $miHide.Header = 'Verbergen naar systeemvak'
+$miHide.Add_Click({ Hide-Overlay })
 $miExit = New-Object Windows.Controls.MenuItem; $miExit.Header = 'Afsluiten'
-$miExit.Add_Click({ $window.Close() })
+$miExit.Add_Click({ Exit-App })
 [void]$menu.Items.Add($miRefresh)
 [void]$menu.Items.Add($miInterval)
 [void]$menu.Items.Add($miSettings)
 [void]$menu.Items.Add($miReset)
 [void]$menu.Items.Add($miStatus)
+[void]$menu.Items.Add($miHide)
 [void]$menu.Items.Add((New-Object Windows.Controls.Separator))
 [void]$menu.Items.Add($miExit)
 $RootBorder.ContextMenu = $menu
+
+# --- Systeemvak (tray): altijd bereikbaar, ook als het paneel verborgen is ---
+$script:ExitRequested = $false
+$script:LastIconHandle = [IntPtr]::Zero
+$script:HintShown = $false
+Add-Type -Namespace TrayNative -Name Ico -MemberDefinition '[DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr hIcon);'
+
+function Show-Overlay {
+    $window.Show()
+    Ensure-OnScreen
+    if ($script:Hwnd) { [VDesk.Helper]::EnsureOnCurrent($script:Hwnd) }
+    $window.Topmost = $false; $window.Topmost = $true
+    if (-not $script:OverlayVisible) { $script:OverlayVisible = $true; Save-Settings }
+    Update-TrayMenu
+}
+
+function Hide-Overlay {
+    $window.Hide()
+    if ($script:OverlayVisible) { $script:OverlayVisible = $false; Save-Settings }
+    Update-TrayMenu
+    if (-not $script:HintShown -and $script:NotifyIcon) {
+        $script:HintShown = $true
+        $script:NotifyIcon.BalloonTipTitle = 'Claude usage'
+        $script:NotifyIcon.BalloonTipText = 'De overlay draait door in het systeemvak. Dubbelklik het icoon om hem terug te halen.'
+        $script:NotifyIcon.ShowBalloonTip(4000)
+    }
+}
+
+function Toggle-Overlay {
+    if ($window.IsVisible) { Hide-Overlay } else { Show-Overlay }
+}
+
+function Exit-App {
+    $script:ExitRequested = $true
+    try { if ($script:NotifyIcon) { $script:NotifyIcon.Visible = $false; $script:NotifyIcon.Dispose() } } catch { }
+    $window.Close()
+}
+
+function Update-TrayMenu {
+    if ($script:TrayToggleItem) {
+        $script:TrayToggleItem.Text = if ($window.IsVisible) { 'Paneel verbergen' } else { 'Paneel tonen' }
+    }
+}
+
+function Get-TrayColor {
+    if ($script:MaxPct -ge 90)     { return ([System.Drawing.Color]::FromArgb(242, 87, 87)) }
+    elseif ($script:MaxPct -ge 70) { return ([System.Drawing.Color]::FromArgb(242, 169, 59)) }
+    else                           { return ([System.Drawing.Color]::FromArgb(87, 199, 122)) }
+}
+
+function Update-TrayIcon {
+    if (-not $script:NotifyIcon) { return }
+    try {
+        $pct = [int][Math]::Round([double]$script:MaxPct)
+        $bmp = New-Object System.Drawing.Bitmap 32, 32
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAlias
+        $g.Clear([System.Drawing.Color]::Transparent)
+        $brush = New-Object System.Drawing.SolidBrush (Get-TrayColor)
+        $g.FillEllipse($brush, 0, 0, 31, 31)
+        $txt = "$pct"
+        $fs = if ($pct -ge 100) { 12 } elseif ($pct -ge 10) { 16 } else { 19 }
+        $font = New-Object System.Drawing.Font('Segoe UI', $fs, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+        $sf = New-Object System.Drawing.StringFormat
+        $sf.Alignment = [System.Drawing.StringAlignment]::Center
+        $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
+        $g.DrawString($txt, $font, [System.Drawing.Brushes]::White, (New-Object System.Drawing.RectangleF 0, 0, 32, 33), $sf)
+        $g.Dispose()
+
+        $hicon = $bmp.GetHicon()
+        $script:NotifyIcon.Icon = [System.Drawing.Icon]::FromHandle($hicon)
+        if ($script:LastIconHandle -ne [IntPtr]::Zero) { [void][TrayNative.Ico]::DestroyIcon($script:LastIconHandle) }
+        $script:LastIconHandle = $hicon
+        $bmp.Dispose(); $font.Dispose(); $brush.Dispose(); $sf.Dispose()
+
+        # tooltip: korte samenvatting van de limieten
+        $parts = @()
+        if ($script:LastBuckets) {
+            foreach ($b in $script:LastBuckets) {
+                if ([string]$b.Key -eq 'extra_usage') { continue }
+                $parts += ('{0} {1:0}%' -f $b.LabelCompact, $b.Pct)
+            }
+        }
+        $tip = 'Claude usage'
+        if ($parts.Count) { $tip = ($parts -join ' | ') }
+        if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 60) + '...' }
+        $script:NotifyIcon.Text = $tip
+    } catch { Write-ErrorLog 'TrayIcon' $_.Exception.Message }
+}
+
+$trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$script:TrayToggleItem = $trayMenu.Items.Add('Paneel tonen')
+$script:TrayToggleItem.add_Click({ Toggle-Overlay })
+[void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+$tmRefresh = $trayMenu.Items.Add('Nu verversen')
+$tmRefresh.add_Click({ $sync.Force = $true })
+$tmSettings = $trayMenu.Items.Add('Instellingen...')
+$tmSettings.add_Click({ Show-Overlay; Show-SettingsWindow })
+$tmReset = $trayMenu.Items.Add('Terug naar rechtsonder')
+$tmReset.add_Click({ $script:UserMoved = $false; Show-Overlay; Set-DefaultPosition; Save-Settings })
+$tmStatus = $trayMenu.Items.Add('Statuspagina openen')
+$tmStatus.add_Click({ try { Start-Process 'https://status.claude.com' } catch { } })
+[void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+$tmExit = $trayMenu.Items.Add('Afsluiten')
+$tmExit.add_Click({ Exit-App })
+
+$script:NotifyIcon = New-Object System.Windows.Forms.NotifyIcon
+$script:NotifyIcon.Text = 'Claude usage'
+$script:NotifyIcon.Visible = $true
+$script:NotifyIcon.ContextMenuStrip = $trayMenu
+$script:NotifyIcon.add_MouseDoubleClick({ Toggle-Overlay })
+Update-TrayIcon
 
 # Bij hoogte-wijziging (SizeToContent) de onderkant verankerd houden
 $window.Add_SizeChanged({
@@ -1475,12 +1649,28 @@ $window.Add_ContentRendered({
     } catch { }
 
     $timer.Start()
+    if ($script:PosResetMin -gt 0) { $script:NextPosReset = (Get-Date).AddMinutes($script:PosResetMin) }
+
+    # Als het paneel de vorige keer verborgen was: alleen het tray-icoon tonen
+    if (-not $script:OverlayVisible) { $window.Hide() }
+    Update-TrayMenu
+})
+
+$window.Add_Closing({
+    param($s, $e)
+    # Kruisje/Alt+F4 verbergt naar het systeemvak; echt afsluiten gaat via 'Afsluiten'
+    if (-not $script:ExitRequested) {
+        $e.Cancel = $true
+        Hide-Overlay
+    }
 })
 
 $window.Add_Closed({
     Save-Settings
     $sync.Stop = $true
     $timer.Stop()
+    try { if ($script:NotifyIcon) { $script:NotifyIcon.Visible = $false; $script:NotifyIcon.Dispose() } } catch { }
+    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.InvokeShutdown()
 })
 
 # Debug: self-render van de UI naar PNG (onafhankelijk van DWM/PrintWindow)
@@ -1504,10 +1694,15 @@ if ($DumpPng) {
     $script:DumpTimer.Start()
 }
 
-[void]$window.ShowDialog()
+# Modeless tonen + eigen dispatcher-lus, zodat het venster verborgen kan worden
+# terwijl de app in het systeemvak blijft draaien.
+$window.Show()
+if (-not $script:OverlayVisible) { $window.Hide() }
+[System.Windows.Threading.Dispatcher]::Run()
 
 # --- Opruimen ---------------------------------------------------------------
 $sync.Stop = $true
+try { if ($script:NotifyIcon) { $script:NotifyIcon.Visible = $false; $script:NotifyIcon.Dispose() } } catch { }
 try { $worker.Stop() } catch { }
 try { $worker.Dispose() } catch { }
 try { $runspace.Close() } catch { }

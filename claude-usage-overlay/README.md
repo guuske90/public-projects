@@ -41,7 +41,9 @@ automatisch ververst; je hoeft dit maar één keer te doen.
 
 Via het tandwiel (of rechtermuisklik > Instellingen...):
 
-- Ververs-interval (30s / 1m / 2m / 5m)
+- Ververs-interval (1m / 5m / 10m / 30m)
+- Positie automatisch resetten (uit / 15m / 30m / 1u / 2u / 4u): zet het paneel
+  periodiek terug naar rechtsonder, voor als het toch wegraakt
 - Dekking van de achtergrond in rust en bij hover (%)
 - Compacte weergave aan/uit
 - Extra usage (credits)-balk tonen of verbergen
